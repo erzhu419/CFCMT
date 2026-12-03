@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-MODE=${1:-daemon_wait}
+MODE=${1:-inner}
 STAGE=${2:-all_pilot}
 DATA_DIR=${3:-/home/erzhu419/scheduleurm_work/CFCMT_route_a_latent_queue_20261203/data}
 RESULT_DIR=${4:-/home/erzhu419/scheduleurm_work/CFCMT_route_a_latent_queue_20261203/results}
@@ -9,6 +9,8 @@ WORKERS=${5:-12}
 EVAL_SPLIT=${6:-dev}
 P_CV=${7:-0.10}
 CONTROL_LAW_JSON=${8:-}
+ADAPT_DRAW_INDEX=${ADAPT_DRAW_INDEX:--1}
+EXPANDED_VIRGIN_COUNT=${EXPANDED_VIRGIN_COUNT:-0}
 
 mkdir -p "$DATA_DIR/logs" "$RESULT_DIR"
 
@@ -19,14 +21,26 @@ if [[ "$MODE" == "daemon_wait" ]]; then
     PID=$!
     echo "STARTED_PID=$PID LOG=$LOG DATA_DIR=$DATA_DIR RESULT_DIR=$RESULT_DIR"
     sleep 1
+    set +e
     tail --pid="$PID" -n +1 -f "$LOG"
-    exit 0
+    wait "$PID"
+    EXIT_CODE=$?
+    exit "$EXIT_CODE"
 fi
 
 SCRIPT_REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 CODE_ROOT="${CODE_ROOT:-$SCRIPT_REPO_ROOT}"
 REF_ROOT="/home/erzhu419/scheduleurm_work/CFCMT_V93_exact_reference_20261031"
 PILOT_ROOT="/home/erzhu419/scheduleurm_work/CFCMT_partial_cv_pilot_20261118"
+
+# Preserve paths relative to the caller before changing to the checkout.
+[[ "$DATA_DIR" == /* ]] || DATA_DIR="$PWD/$DATA_DIR"
+[[ "$RESULT_DIR" == /* ]] || RESULT_DIR="$PWD/$RESULT_DIR"
+if [[ -n "$CONTROL_LAW_JSON" && "$CONTROL_LAW_JSON" != /* ]]; then
+    CONTROL_LAW_JSON="$PWD/$CONTROL_LAW_JSON"
+fi
+cd "$CODE_ROOT"
+CODE_ROOT="$PWD"
 
 export PYTHONPATH="${CODE_ROOT}:${REF_ROOT}/runtime"
 export LD_LIBRARY_PATH="${REF_ROOT}/python/lib"
@@ -70,5 +84,7 @@ exec "$PY" -m experiments.tsc_latent_queue_transfer_20261203.route_a_pipeline \
     --workers "$WORKERS" \
     --eval-split "$EVAL_SPLIT" \
     --p-cv "$P_CV" \
+    --adapt-draw-index "$ADAPT_DRAW_INDEX" \
+    --expanded-virgin-count "$EXPANDED_VIRGIN_COUNT" \
     --enable-resume \
     "${EXTRA_ARGS[@]}"

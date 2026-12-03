@@ -56,6 +56,8 @@ def paired_block_sign_flip_and_bootstrap(
     for b in blocks:
         if b.shape[0] < 1 or b.shape[1] != n_metrics:
             raise ValueError(f"Inconsistent block shape {b.shape}, expected (*, {n_metrics}).")
+        if not np.all(np.isfinite(b)):
+            raise ValueError("Paired sign-flip blocks must contain only finite values.")
 
     means = np.sum([b.mean(axis=0) for b in blocks], axis=0)
 
@@ -67,30 +69,33 @@ def paired_block_sign_flip_and_bootstrap(
     intervals = np.quantile(boot_draws, [0.025, 0.975], axis=0).T
 
     total_seeds = sum(b.shape[0] for b in blocks)
-    observed = np.abs(means)
-    tol = 1e-10
+    # Use the reference's sum scale while preserving equal block weight for unequal sizes.
+    mean_block_size = total_seeds / len(blocks)
+    sign_blocks = [b * (mean_block_size / b.shape[0]) for b in blocks]
+    observed = np.abs(np.sum([b.sum(axis=0) for b in sign_blocks], axis=0))
+    tol = 1e-8
 
     if total_seeds <= int(max_exact_total_seeds):
-        if len(blocks) == 2:
-            s0 = np.array(list(product((-1.0, 1.0), repeat=blocks[0].shape[0])), dtype=np.float64)
-            s1 = np.array(list(product((-1.0, 1.0), repeat=blocks[1].shape[0])), dtype=np.float64)
-            f0 = (s0 @ blocks[0]) / float(blocks[0].shape[0])
-            f1 = (s1 @ blocks[1]) / float(blocks[1].shape[0])
+        if len(sign_blocks) == 2:
+            s0 = np.array(list(product((-1.0, 1.0), repeat=sign_blocks[0].shape[0])), dtype=np.float64)
+            s1 = np.array(list(product((-1.0, 1.0), repeat=sign_blocks[1].shape[0])), dtype=np.float64)
+            f0 = s0 @ sign_blocks[0]
+            f1 = s1 @ sign_blocks[1]
             totals = np.abs(f0[:, None, :] + f1[None, :, :])
             raw_p = np.mean(totals >= observed[None, None, :] - tol, axis=(0, 1))
         else:
             acc = np.zeros((1, n_metrics), dtype=np.float64)
-            for b in blocks:
+            for b in sign_blocks:
                 sb = np.array(list(product((-1.0, 1.0), repeat=b.shape[0])), dtype=np.float64)
-                fb = (sb @ b) / float(b.shape[0])
+                fb = sb @ b
                 acc = (acc[:, None, :] + fb[None, :, :]).reshape(-1, n_metrics)
             raw_p = np.mean(np.abs(acc) >= observed[None, :] - tol, axis=0)
     else:
         mc_rng = np.random.default_rng(int(rng_seed) + 17)
         mc_totals = np.zeros((int(mc_sign_flips), n_metrics), dtype=np.float64)
-        for b in blocks:
+        for b in sign_blocks:
             signs = mc_rng.choice((-1.0, 1.0), size=(int(mc_sign_flips), b.shape[0]))
-            mc_totals += (signs @ b) / float(b.shape[0])
+            mc_totals += signs @ b
         hits = np.sum(np.abs(mc_totals) >= observed[None, :] - tol, axis=0)
         raw_p = (hits + 1.0) / (float(mc_sign_flips) + 1.0)
 
@@ -183,15 +188,15 @@ def paired_three_city_audit(
     n_bootstrap: int = 10_000,
     rng_seed: int = 20261119,
 ) -> dict[str, Any]:
-    """Run exact 3-city two-panel paired sign-flip + 10k bootstrap + Holm-Bonferroni audit."""
-    by_key: dict[tuple[str, str, int], list[list[float]]] = defaultdict(list)
+    """Audit matched scenario cells with paired sign flips, block bootstrap, and Holm adjustment."""
+    by_key: dict[tuple[str, str, int], list[tuple[str, list[float]]]] = defaultdict(list)
     for r in rows:
         key = (str(r["family"]), str(r["policy"]), int(r["seed"]))
-        by_key[key].append([float(r[m]) for m in metrics])
-    city_seed_means = {k: np.mean(v, axis=0) for k, v in by_key.items()}
+        by_key[key].append((str(r.get("scenario", "")), [float(r[m]) for m in metrics]))
+    city_seed_scenarios = {k: {scenario for scenario, _ in v} for k, v in by_key.items()}
 
     cand_seeds = {
-        c: sorted(s for (f, p, s) in city_seed_means if f == c and p == candidate_policy)
+        c: sorted(s for (f, p, s) in by_key if f == c and p == candidate_policy)
         for c in CITY_ORDER
     }
     present_cities = [c for c in CITY_ORDER if cand_seeds[c]]
@@ -204,13 +209,22 @@ def paired_three_city_audit(
     for comp in comparator_policies:
         if comp == candidate_policy:
             continue
-        common_seeds = {
-            c: sorted(
-                set(cand_seeds[c])
-                & {s for (f, p, s) in city_seed_means if f == c and p == comp}
-            )
-            for c in present_cities
-        }
+        common_seeds: dict[str, list[int]] = {c: [] for c in present_cities}
+        paired_means: dict[tuple[str, str, int], np.ndarray] = {}
+        for city in present_cities:
+            for seed in cand_seeds[city]:
+                cand_key = (city, candidate_policy, seed)
+                comp_key = (city, comp, seed)
+                scenarios = city_seed_scenarios[cand_key].intersection(
+                    city_seed_scenarios.get(comp_key, ())
+                )
+                if not scenarios:
+                    continue
+                common_seeds[city].append(seed)
+                for key in (cand_key, comp_key):
+                    paired_means[key] = np.mean(
+                        [values for scenario, values in by_key[key] if scenario in scenarios], axis=0
+                    )
         if any(len(common_seeds[c]) == 0 for c in present_cities):
             continue
 
@@ -219,10 +233,10 @@ def paired_three_city_audit(
             panel_1 = np.array(
                 [
                     (
-                        city_seed_means[("la", candidate_policy, s)]
-                        - city_seed_means[("la", comp, s)]
-                        + city_seed_means[("jinan", candidate_policy, s)]
-                        - city_seed_means[("jinan", comp, s)]
+                        paired_means[("la", candidate_policy, s)]
+                        - paired_means[("la", comp, s)]
+                        + paired_means[("jinan", candidate_policy, s)]
+                        - paired_means[("jinan", comp, s)]
                     )
                     / 3.0
                     for s in common_seeds["la"]
@@ -232,8 +246,8 @@ def paired_three_city_audit(
             panel_2 = np.array(
                 [
                     (
-                        city_seed_means[("saltlake", candidate_policy, s)]
-                        - city_seed_means[("saltlake", comp, s)]
+                        paired_means[("saltlake", candidate_policy, s)]
+                        - paired_means[("saltlake", comp, s)]
                     )
                     / 3.0
                     for s in common_seeds["saltlake"]
@@ -246,8 +260,8 @@ def paired_three_city_audit(
                 np.array(
                     [
                         (
-                            city_seed_means[(c, candidate_policy, s)]
-                            - city_seed_means[(c, comp, s)]
+                            paired_means[(c, candidate_policy, s)]
+                            - paired_means[(c, comp, s)]
                         )
                         / n_c
                         for s in common_seeds[c]

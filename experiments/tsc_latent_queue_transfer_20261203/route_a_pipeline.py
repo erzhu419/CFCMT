@@ -2,7 +2,7 @@
 
 Strict Server-Data-Only Rule:
 - ALL `.npz` trajectory datasets, `.pkl` models, and resume checkpoints stay strictly inside `--data-dir`.
-- `--result-dir` receives ONLY compact `< 500 KB` JSON manifests/audits and `version_report.md`.
+- `--result-dir` receives only compact JSON manifests/audits and `version_report.md`.
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ import argparse
 from concurrent.futures import ProcessPoolExecutor, as_completed
 import copy
 from dataclasses import asdict
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -30,6 +31,7 @@ from experiments.tsc_latent_queue_transfer_20261203.cfcmt_lq_model import (
     AnalyticalPressureConfig,
     DenseH2OLatentQueueEstimator,
     FactoredLatentQueueEstimator,
+    LaneStatePrediction,
     SourcePlaceboLatentQueueEstimator,
     TargetOnlyLatentQueueEstimator,
     compute_physics_baseline_estimates,
@@ -46,6 +48,8 @@ from experiments.tsc_latent_queue_transfer_20261203.scenario_registry import (
     DEFAULT_ROUTE_A_RESULT_DIR,
     DEFAULT_SOURCE_SCENARIOS_DIR,
     DEFAULT_STAGED_SCENARIOS_DIR,
+    MAX_RESULT_DIR_BYTES_DEFAULT,
+    MAX_RESULT_DIR_BYTES_EXPANDED,
     SCENARIO_TO_TARGET_FAMILY,
     SOURCE_SCENARIO_DOMAINS,
     SOURCE_SEEDS,
@@ -87,6 +91,9 @@ CLOSED_LOOP_POLICIES: tuple[str, ...] = (
     "source_placebo_lq_b0_sagp",
 )
 FEW_SHOT_BUDGETS_MIN: tuple[int, ...] = (15, 30, 60)
+OFFLINE_ESTIMATE_KEYS = ("halted", "moving", "q_eff", "down_occ")
+CONS_GP_ESTIMATES_KEY = "cons_gp_estimates"
+FROZEN_RL_POLICIES = ("mplight_cv_ep16", "transfer_mplight_cv_ep2")
 NPZ_ARRAY_KEYS: tuple[str, ...] = (
     "X_halted", "X_moving", "X_down_occ", "X_dense",
     "anchor_halted", "anchor_moving", "anchor_down_occ",
@@ -111,11 +118,11 @@ def load_control_law_config(control_law_json: Path | None) -> AnalyticalPressure
     return AnalyticalPressureConfig(**allowed)
 
 
-def _concat_npz_files(npz_paths: Sequence[Path], out_path: Path) -> int:
-    buckets: dict[str, list[np.ndarray]] = {k: [] for k in NPZ_ARRAY_KEYS}
+def _concat_npz_files(npz_paths: Sequence[Path], out_path: Path, array_keys: Sequence[str]) -> int:
+    buckets: dict[str, list[np.ndarray]] = {k: [] for k in array_keys}
     for p in npz_paths:
         with np.load(p, allow_pickle=False) as d:
-            for k in NPZ_ARRAY_KEYS:
+            for k in array_keys:
                 buckets[k].append(d[k])
     merged = {k: np.concatenate(v, axis=0) for k, v in buckets.items() if v}
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -124,14 +131,16 @@ def _concat_npz_files(npz_paths: Sequence[Path], out_path: Path) -> int:
 
 
 def slice_dataset_by_budget_minutes(dataset: Mapping[str, np.ndarray], budget_min: int) -> dict[str, np.ndarray]:
-    """Slice passive target dataset equally across adapt seeds for exact `budget_min` minutes."""
+    """Allocate `budget_min` total rollout-minutes equally across scenario/seed streams."""
     epochs = np.asarray(dataset["epoch_sec"], dtype=np.float64)
-    seeds = np.asarray(dataset["seed_ids"])
-    n_seeds = max(len(np.unique(seeds)), 1)
-    cutoff = WARMUP_SEC + (float(budget_min) * 60.0) / float(n_seeds)
-    mask = epochs < cutoff - 1e-9
+    streams = np.rec.fromarrays([dataset["scenario_ids"], dataset["seed_ids"]])
+    n_streams = np.unique(streams).size
+    if n_streams == 0:
+        raise ValueError("Cannot allocate a few-shot budget to an empty passive dataset.")
+    cutoff = WARMUP_SEC + float(budget_min) * 60.0 / n_streams
+    mask = (epochs >= WARMUP_SEC) & (epochs < cutoff)
     if not np.any(mask):
-        mask = np.ones(epochs.shape[0], dtype=bool)
+        raise ValueError(f"No passive rows within the {budget_min}-minute budget across {n_streams} scenario/seed streams.")
     return {k: np.asarray(v)[mask] for k, v in dataset.items()}
 
 
@@ -152,11 +161,15 @@ def _dataset_to_bundle(ds: Mapping[str, np.ndarray]) -> LaneFeatureBundle:
 
 def _offline_error_metrics(pred_map: Mapping[str, np.ndarray], ds: Mapping[str, np.ndarray]) -> dict[str, float]:
     out: dict[str, float] = {}
-    for k in ("halted", "moving", "q_eff", "down_occ"):
+    for k in OFFLINE_ESTIMATE_KEYS:
         diff = np.asarray(pred_map[k], dtype=np.float64) - np.asarray(ds[f"y_{k}"], dtype=np.float64)
         out[f"{k}_rmse"] = round(float(np.sqrt(np.mean(diff * diff))), 4)
         out[f"{k}_mae"] = round(float(np.mean(np.abs(diff))), 4)
     return out
+
+
+def _prediction_arrays(pred: LaneStatePrediction) -> dict[str, np.ndarray]:
+    return {"halted": pred.n_halted, "moving": pred.n_moving, "q_eff": pred.q_eff, "down_occ": pred.down_occ}
 
 
 def collect_passive_rollout_worker(task: dict[str, Any]) -> dict[str, Any]:
@@ -175,6 +188,8 @@ def collect_passive_rollout_worker(task: dict[str, Any]) -> dict[str, Any]:
     rng = np.random.default_rng(seed * 1009 + sum(ord(c) for c in scenario))
     sumo_api = load_libsumo()
     rec: dict[str, list[np.ndarray]] = {k: [] for k in NPZ_ARRAY_KEYS}
+    if task.get("record_cons_gp"):
+        rec[CONS_GP_ESTIMATES_KEY] = []
 
     with tempfile.TemporaryDirectory(prefix="cfcmt_lq_collect_") as tmp_dir:
         _start_sumo(sumo_api, Path(task["sumocfg"]), seed, tripinfo_output=Path(tmp_dir) / "trip.xml")
@@ -209,6 +224,10 @@ def collect_passive_rollout_worker(task: dict[str, Any]) -> dict[str, Any]:
                     rec["seed_ids"].append(np.full(n_l, seed, dtype=np.int32))
                     rec["scenario_ids"].append(np.full(n_l, scenario))
                     rec["domain_ids"].append(np.full(n_l, domain))
+                    if CONS_GP_ESTIMATES_KEY in rec:
+                        # The mean of per-exit capped occupancies requires the live observer.
+                        cons_gp = _prediction_arrays(compute_physics_baseline_estimates(b, observer))
+                        rec[CONS_GP_ESTIMATES_KEY].append(np.column_stack([cons_gp[k] for k in OFFLINE_ESTIMATE_KEYS]))
 
                 mode = "conservation_gp" if rng.random() < 0.80 else "shockwave_gp"
                 for tls_id in sorted(infos):
@@ -256,8 +275,12 @@ def eval_closed_loop_cell_worker(task: dict[str, Any]) -> dict[str, Any]:
     cfg = AnalyticalPressureConfig(**task["pressure_cfg"])
     model = None
     if task.get("model_path"):
-        with open(task["model_path"], "rb") as fh:
-            model = pickle.load(fh)
+        model_bytes = Path(task["model_path"]).read_bytes()
+        expected_sha256 = task.get("model_file_sha256")
+        if expected_sha256 is not None and hashlib.sha256(model_bytes).hexdigest() != expected_sha256:
+            raise ValueError(f"Model file changed during evaluation setup: {task['model_path']}")
+        model = pickle.loads(model_bytes)
+        del model_bytes
 
     sumo_api = load_libsumo()
     with tempfile.TemporaryDirectory(prefix="cfcmt_lq_eval_") as tmp_dir:
@@ -279,8 +302,10 @@ def eval_closed_loop_cell_worker(task: dict[str, Any]) -> dict[str, Any]:
 
             while float(sumo_api.simulation.getTime()) < end_t:
                 now_t = float(sumo_api.simulation.getTime())
-                if policy.startswith("oracle_"):
-                    _, lane_q, lane_docc, lane_dq = _query_ground_truth_lane_arrays(sumo_api, observer.incoming_lanes, observer.in_to_out_lanes)
+                oracle = policy.startswith("oracle_")
+                if oracle:
+                    _, lane_q, out_occ_cache, out_q_cache = _query_ground_truth_lane_arrays(sumo_api, observer.incoming_lanes, observer.in_to_out_lanes)
+                    lane_docc, lane_dq = out_occ_cache, out_q_cache
                 else:
                     b = extract_lane_mechanism_features(infos=infos, observer=observer, up_nb=up_nb, down_nb=down_nb)
                     pred = compute_physics_baseline_estimates(b, observer) if model is None else model.predict(b)
@@ -290,6 +315,7 @@ def eval_closed_loop_cell_worker(task: dict[str, Any]) -> dict[str, Any]:
                     act = select_phase_from_lane_estimates(
                         info=infos[tls_id], executor=executors[tls_id], observer=observer,
                         lane_q_eff=lane_q, lane_down_occ=lane_docc, lane_down_q=lane_dq, config=cfg,
+                        downstream_by_out_lane=oracle,
                     )
                     executors[tls_id].request(act)
                 steps = min(CONTROL_INTERVAL_SEC, max(int(math.ceil(end_t - now_t)), 0))
@@ -337,14 +363,16 @@ def _run_collection_stage(
     result_dir: Path, workers: int, enable_resume: bool, manifest_meta: Mapping[str, Any],
     worker_fn: Any = collect_passive_rollout_worker,
 ) -> dict[str, Any]:
+    array_keys = NPZ_ARRAY_KEYS + (CONS_GP_ESTIMATES_KEY,) if stage == "collect_target_adapt" else NPZ_ARRAY_KEYS
     pending, rows = [], []
     for t in tasks:
         p = Path(t["out_npz"])
         if enable_resume and p.is_file():
             with np.load(p, allow_pickle=False) as d:
-                rows.append({"scenario": t["scenario"], "domain": t["domain"], "seed": t["seed"], "n_rows": int(d["y_halted"].shape[0]), "state_restores": 0})
-        else:
-            pending.append(t)
+                if all(k in d.files for k in array_keys):
+                    rows.append({"scenario": t["scenario"], "domain": t["domain"], "seed": t["seed"], "n_rows": int(d["y_halted"].shape[0]), "state_restores": 0})
+                    continue
+        pending.append(t)
     total, done = len(tasks), len(rows)
     print(f"SCHEDULEURM_PROGRESS stage={stage} done={done}/{total} pct={100.0 * done / max(total, 1):.1f}", flush=True)
     if pending:
@@ -355,7 +383,7 @@ def _run_collection_stage(
                 rows.append(rec)
                 done += 1
                 print(f"SCHEDULEURM_PROGRESS stage={stage} done={done}/{total} pct={100.0 * done / max(total, 1):.1f} cell={rec['scenario']}:s{rec['seed']}", flush=True)
-    merged_counts = {lbl: _concat_npz_files(paths, Path(lbl)) for lbl, paths in merge_groups.items()}
+    merged_counts = {lbl: _concat_npz_files(paths, Path(lbl), array_keys) for lbl, paths in merge_groups.items()}
     manifest = {**manifest_meta, "stage": stage, "state_restores": 0, "total_rollouts": len(rows), "total_rows": sum(r["n_rows"] for r in rows), "merged_dataset_rows": merged_counts, "rollouts": sorted(rows, key=lambda x: (str(x["scenario"]), int(x["seed"])))}
     (result_dir / f"{stage}_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     audit_result_dir_hygiene(result_dir)
@@ -391,33 +419,45 @@ def run_fit_models(*, data_dir: Path, result_dir: Path, p_cv: float = 0.10, adap
             t_full = {k: t_npz[k] for k in t_npz.files}
         epochs = np.asarray(t_full["epoch_sec"], dtype=np.float64)
         eval_mask = epochs >= WARMUP_SEC + 1800.0
-        t_eval = {k: v[eval_mask] for k, v in t_full.items()} if np.any(eval_mask) else t_full
+        eval_epochs = epochs[eval_mask]
+        if np.unique(t_full["seed_ids"]).size < 2:
+            raise ValueError(f"{fam}: few-shot adaptation requires at least two distinct seeds for seed-grouped OOF CV.")
+        if not eval_epochs.size:
+            raise ValueError(f"{fam}: no offline holdout rows at or after {WARMUP_SEC + 1800.0:g} seconds.")
+        if CONS_GP_ESTIMATES_KEY not in t_full:
+            raise ValueError(f"{t_path} lacks exact Cons-GP estimates. Rerun collect_target_adapt to refresh the rollout data.")
+        t_eval = {k: v[eval_mask] for k, v in t_full.items()}
         eval_bundle = _dataset_to_bundle(t_eval)
         anc_q = reconstruct_effective_lane_demand(eval_bundle.anchors["halted"], eval_bundle.anchors["moving"], eval_bundle.lane_lengths)
+        cons_gp = dict(zip(OFFLINE_ESTIMATE_KEYS, t_eval[CONS_GP_ESTIMATES_KEY].T, strict=True))
 
         fam_audit: dict[str, Any] = {
             "physics_anchor": _offline_error_metrics({**eval_bundle.anchors, "q_eff": anc_q}, t_eval),
+            "cons_gp_estimator": _offline_error_metrics(cons_gp, t_eval),
         }
         fam_adapt: dict[str, Any] = {}
         for mname, mobj in (("cfcmt_lq_b0", cfcmt_b0), ("dense_h2o_lq_b0", dense_b0), ("source_placebo_lq_b0", placebo_b0)):
-            p = mobj.predict(eval_bundle)
-            fam_audit[mname] = _offline_error_metrics({"halted": p.n_halted, "moving": p.n_moving, "q_eff": p.q_eff, "down_occ": p.down_occ}, t_eval)
+            fam_audit[mname] = _offline_error_metrics(_prediction_arrays(mobj.predict(eval_bundle)), t_eval)
 
         for bmin in FEW_SHOT_BUDGETS_MIN:
             t_slice = slice_dataset_by_budget_minutes(t_full, bmin)
+            group_ids = t_slice["seed_ids"]
+            if np.unique(group_ids).size < 2:
+                raise ValueError(f"{fam}: the {bmin}-minute budget requires at least two distinct seeds for seed-grouped OOF CV.")
+            train_epochs = t_slice["epoch_sec"]
+            if train_epochs.size and not train_epochs.max() < eval_epochs.min():
+                raise ValueError(f"{fam}: the {bmin}-minute training epochs overlap the offline holdout.")
             adapted = copy.deepcopy(cfcmt_b0)
-            fam_adapt[f"fs{bmin}m"] = adapted.adapt_few_shot(t_slice, group_ids=t_slice["seed_ids"])
+            fam_adapt[f"fs{bmin}m"] = adapted.adapt_few_shot(t_slice, group_ids=group_ids)
             with open(m_dir / f"cfcmt_lq_fs{bmin}m_{fam}.pkl", "wb") as fh:
                 pickle.dump(adapted, fh)
-            p = adapted.predict(eval_bundle)
-            fam_audit[f"cfcmt_lq_fs{bmin}m"] = _offline_error_metrics({"halted": p.n_halted, "moving": p.n_moving, "q_eff": p.q_eff, "down_occ": p.down_occ}, t_eval)
+            fam_audit[f"cfcmt_lq_fs{bmin}m"] = _offline_error_metrics(_prediction_arrays(adapted.predict(eval_bundle)), t_eval)
 
         t_slice_30 = slice_dataset_by_budget_minutes(t_full, 30)
         to_model = TargetOnlyLatentQueueEstimator().fit(t_slice_30, random_state=random_state)
         with open(m_dir / f"target_only_lq_fs30m_{fam}.pkl", "wb") as fh:
             pickle.dump(to_model, fh)
-        p_to = to_model.predict(eval_bundle)
-        fam_audit["target_only_lq_fs30m"] = _offline_error_metrics({"halted": p_to.n_halted, "moving": p_to.n_moving, "q_eff": p_to.q_eff, "down_occ": p_to.down_occ}, t_eval)
+        fam_audit["target_only_lq_fs30m"] = _offline_error_metrics(_prediction_arrays(to_model.predict(eval_bundle)), t_eval)
 
         by_family[fam] = fam_audit
         adapt_diagnostics[fam] = fam_adapt
@@ -445,11 +485,59 @@ def _policy_spec(policy: str, family: str, models_dir: Path, sagp_cfg: Analytica
     return cfg, mp
 
 
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _load_eval_checkpoint(path: Path, metadata: Mapping[str, Any]) -> dict[str, Any] | None:
+    try:
+        saved = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(saved, dict) or saved.get("metadata") != metadata:
+        return None
+    row = saved.get("row")
+    if isinstance(row, dict) and all(row.get(k) == metadata[k] for k in ("family", "scenario", "seed", "policy")):
+        return row
+    return None
+
+
+def _load_frozen_rl_rows(
+    path: Path, *, eval_cells: set[tuple[str, int]], p_cv: float,
+) -> list[dict[str, Any]]:
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    rows = raw["rows"] if isinstance(raw, dict) else raw
+    seen: set[tuple[str, int, str]] = set()
+    matched = []
+    for row in rows:
+        policy = str(row["policy"])
+        if policy not in FROZEN_RL_POLICIES or float(row.get("p_cv", p_cv)) != float(p_cv):
+            continue
+        scenario, seed = str(row["scenario"]), int(row["seed"])
+        if (scenario, seed) not in eval_cells:
+            continue
+        key = (scenario, seed, policy)
+        if key in seen:
+            raise ValueError(f"Duplicate frozen RL cell {key} in {path}")
+        seen.add(key)
+        matched.append({
+            "family": SCENARIO_TO_TARGET_FAMILY[scenario], "scenario": scenario, "seed": seed, "policy": policy,
+            "mean_waiting_sec": float(row["mean_waiting_sec"]), "system_vehicle_hours": float(row["system_vehicle_hours"]),
+            **{k: row[k] for k in ("completion_ratio", "switch_count", "spillback_occ40_frac", "collision_incidents", "starting_teleports") if k in row},
+        })
+    return matched
+
+
 def run_eval_closed_loop(
     *, data_dir: Path, result_dir: Path, staged_scenarios_dir: Path, ext_targets_dir: Path,
     eval_split: str = "dev", p_cv: float = 0.10, workers: int = 12,
     control_law_json: Path | None = None, enable_resume: bool = True,
     adapt_draw_index: int = -1, expanded_virgin_count: int = 0,
+    frozen_rl_json: Path | None = None,
     policies: Sequence[str] = CLOSED_LOOP_POLICIES,
     worker_fn: Any = eval_closed_loop_cell_worker,
 ) -> dict[str, Any]:
@@ -462,36 +550,65 @@ def run_eval_closed_loop(
     sagp_cfg = load_control_law_config(control_law_json)
     target_scens = resolve_target_scenarios(staged_scenarios_dir=staged_scenarios_dir, ext_targets_dir=ext_targets_dir, must_exist=True)
 
-    tasks: list[tuple[Path, dict[str, Any]]] = []
+    tasks: list[tuple[Path, dict[str, Any], dict[str, Any]]] = []
+    model_hashes: dict[Path, str] = {}
+    eval_cells: set[tuple[str, int]] = set()
     for scen, cfg_path in target_scens.items():
         fam = SCENARIO_TO_TARGET_FAMILY[scen]
         seeds = target_eval_seeds_for_split(fam, eval_split, expanded_virgin_count=expanded_virgin_count)
-        for seed in seeds:
-            for pol in policies:
-                pcfg, mpath = _policy_spec(pol, fam, m_dir, sagp_cfg)
-                tasks.append((ckpt_dir / f"{scen}_s{seed}_{pol}.json", {"family": fam, "scenario": scen, "sumocfg": str(cfg_path), "seed": seed, "policy": pol, "p_cv": p_cv, "pressure_cfg": asdict(pcfg), "model_path": str(mpath) if mpath else None}))
+        eval_cells.update((scen, seed) for seed in seeds)
+        for pol in policies:
+            pcfg, mpath = _policy_spec(pol, fam, m_dir, sagp_cfg)
+            if mpath is not None and mpath not in model_hashes:
+                model_hashes[mpath] = _sha256_file(mpath)
+            config = {
+                "policy": pol, "p_cv": float(p_cv), "pressure_cfg": asdict(pcfg),
+                "model_file_sha256": model_hashes[mpath] if mpath is not None else None,
+            }
+            config_bytes = json.dumps(config, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            fingerprint = hashlib.sha256(config_bytes).hexdigest()[:12]
+            for seed in seeds:
+                metadata = {**config, "family": fam, "scenario": scen, "seed": seed, "sumocfg": str(cfg_path)}
+                task = {**metadata, "model_path": str(mpath) if mpath is not None else None}
+                tasks.append((ckpt_dir / f"{scen}_s{seed}_{pol}_{fingerprint}.json", metadata, task))
+
+    frozen_rows = []
+    if frozen_rl_json is not None and eval_split == "virgin":
+        frozen_rows = _load_frozen_rl_rows(frozen_rl_json, eval_cells=eval_cells, p_cv=p_cv)
 
     completed, pending = [], []
-    for ckpt, t in tasks:
-        if enable_resume and ckpt.is_file():
-            completed.append(json.loads(ckpt.read_text(encoding="utf-8")))
+    for ckpt, metadata, task in tasks:
+        row = _load_eval_checkpoint(ckpt, metadata) if enable_resume else None
+        if row is not None:
+            completed.append(row)
         else:
-            pending.append((ckpt, t))
+            pending.append((ckpt, metadata, task))
     total, done = len(tasks), len(completed)
     print(f"SCHEDULEURM_PROGRESS stage=eval_closed_loop done={done}/{total} pct={100.0 * done / max(total, 1):.1f}", flush=True)
     if pending:
         with ProcessPoolExecutor(max_workers=max(1, int(workers))) as pool:
-            fmap = {pool.submit(worker_fn, t): ckpt for ckpt, t in pending}
+            fmap = {pool.submit(worker_fn, task): (ckpt, metadata) for ckpt, metadata, task in pending}
             for fut in as_completed(fmap):
                 row = fut.result()
-                fmap[fut].write_text(json.dumps(row), encoding="utf-8")
+                ckpt, metadata = fmap[fut]
+                with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=ckpt_dir, suffix=".tmp", delete=False) as fh:
+                    temp_path = Path(fh.name)
+                    try:
+                        json.dump({"metadata": metadata, "row": row}, fh)
+                        fh.close()
+                        temp_path.replace(ckpt)
+                    finally:
+                        temp_path.unlink(missing_ok=True)
                 completed.append(row)
                 done += 1
                 if done % 10 == 0 or done == total:
                     print(f"SCHEDULEURM_PROGRESS stage=eval_closed_loop done={done}/{total} pct={100.0 * done / max(total, 1):.1f} cell={row['scenario']}:{row['policy']}:s{row['seed']}", flush=True)
 
+    completed.extend(frozen_rows)
     tables = build_city_summary_tables(completed)
     baselines = ("cons_gp", "maxred_cons_gp", "cons_sagp", "dense_h2o_lq_b0_sagp", "target_only_lq_fs30m_sagp", "source_placebo_lq_b0_sagp")
+    if any(row["policy"] == "mplight_cv_ep16" for row in frozen_rows):
+        baselines += ("mplight_cv_ep16",)
     paired = {
         cand: paired_three_city_audit(completed, candidate_policy=cand, comparator_policies=baselines)
         for cand in (
@@ -519,7 +636,8 @@ def run_eval_closed_loop(
         city_tables=tables, paired_audits=paired, offline_audit=offline_audit,
     )
     (r_dir / "version_report.md").write_text(report_md, encoding="utf-8")
-    audit_result_dir_hygiene(r_dir)
+    result_cap = MAX_RESULT_DIR_BYTES_EXPANDED if eval_split == "virgin" and expanded_virgin_count else MAX_RESULT_DIR_BYTES_DEFAULT
+    audit_result_dir_hygiene(r_dir, max_total_bytes=result_cap)
     return summary
 
 
@@ -532,6 +650,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--p-cv", type=float, default=0.10)
     p.add_argument("--eval-split", choices=("dev", "virgin"), default="dev")
     p.add_argument("--control-law-json", type=Path, default=None)
+    p.add_argument("--frozen-rl-json", type=Path, default=None)
     p.add_argument("--enable-resume", action="store_true")
     p.add_argument("--staged-scenarios-dir", type=Path, default=DEFAULT_STAGED_SCENARIOS_DIR)
     p.add_argument("--source-scenarios-dir", type=Path, default=DEFAULT_SOURCE_SCENARIOS_DIR)
@@ -564,13 +683,13 @@ def main(argv: Sequence[str] | None = None) -> None:
                 out_npz = str(d_dir / "datasets" / f"target_adapt_{fam}_{ptag}_d{args.adapt_draw_index}.npz")
                 for sd in a_seeds:
                     p_out = ckpt_dir / f"{s}_s{sd}.npz"
-                    tasks.append({"scenario": s, "domain": fam, "sumocfg": str(c), "seed": sd, "p_cv": args.p_cv, "out_npz": str(p_out)})
+                    tasks.append({"scenario": s, "domain": fam, "sumocfg": str(c), "seed": sd, "p_cv": args.p_cv, "out_npz": str(p_out), "record_cons_gp": True})
                     groups.setdefault(out_npz, []).append(p_out)
             _run_collection_stage(stage=st, tasks=tasks, merge_groups=groups, result_dir=r_dir, workers=args.workers, enable_resume=args.enable_resume, manifest_meta={"p_cv": args.p_cv, "adapt_draw_index": args.adapt_draw_index, "seeds": list(a_seeds)})
         elif st == "fit_models":
             run_fit_models(data_dir=d_dir, result_dir=r_dir, p_cv=args.p_cv, adapt_draw_index=args.adapt_draw_index)
         elif st == "eval_closed_loop":
-            run_eval_closed_loop(data_dir=d_dir, result_dir=r_dir, staged_scenarios_dir=args.staged_scenarios_dir, ext_targets_dir=args.ext_targets_dir, eval_split=args.eval_split, p_cv=args.p_cv, workers=args.workers, control_law_json=args.control_law_json, enable_resume=args.enable_resume, adapt_draw_index=args.adapt_draw_index, expanded_virgin_count=args.expanded_virgin_count)
+            run_eval_closed_loop(data_dir=d_dir, result_dir=r_dir, staged_scenarios_dir=args.staged_scenarios_dir, ext_targets_dir=args.ext_targets_dir, eval_split=args.eval_split, p_cv=args.p_cv, workers=args.workers, control_law_json=args.control_law_json, enable_resume=args.enable_resume, adapt_draw_index=args.adapt_draw_index, expanded_virgin_count=args.expanded_virgin_count, frozen_rl_json=args.frozen_rl_json)
 
 
 if __name__ == "__main__":

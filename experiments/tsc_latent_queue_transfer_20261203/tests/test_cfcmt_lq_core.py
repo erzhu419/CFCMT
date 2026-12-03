@@ -11,6 +11,7 @@ from typing import Any
 import numpy as np
 import pytest
 
+import experiments.tsc_latent_queue_transfer_20261203.cfcmt_lq_model as model_mod
 from experiments.tsc_partial_cv_pilot_20261118.cfcmt_cv_model import (
     build_1hop_tls_neighbors,
 )
@@ -38,6 +39,9 @@ from experiments.tsc_latent_queue_transfer_20261203.cfcmt_lq_model import (
     compute_domain_balanced_weights,
     compute_physics_baseline_estimates,
     select_phase_from_lane_estimates,
+)
+from experiments.tsc_latent_queue_transfer_20261203.stage0_dev_diagnostic import (
+    _query_ground_truth_lane_arrays,
 )
 
 
@@ -428,36 +432,42 @@ def test_adversarial_sandwich_bounds_invariant() -> None:
     ds = _make_synthetic_dataset(rng, 240)
     bundle = _dataset_to_bundle(ds)
 
-    est = FactoredLatentQueueEstimator().fit(ds, random_state=42)
-    dense_est = DenseH2OLatentQueueEstimator().fit(ds, random_state=42)
-
-    for sign in (+1.0, -1.0):
-        for m in ("halted", "moving", "down_occ"):
-            est.adapters_[m] = type(est.adapters_[m])(
-                mechanism=m, a=1.0, b=sign * 1e6
+    for estimator_type in (FactoredLatentQueueEstimator, DenseH2OLatentQueueEstimator):
+        est = estimator_type().fit(ds, random_state=42)
+        for sign in (+1.0, -1.0):
+            for m in ("halted", "moving", "down_occ"):
+                est.adapters_[m] = type(est.adapters_[m])(
+                    mechanism=m, a=1.0, b=sign * 1e6
+                )
+            pred = est.predict(bundle)
+            lane_cap = bundle.lane_lengths / 7.5
+            assert np.all(pred.n_halted >= bundle.lower_bounds["halted"] - 1e-12)
+            assert np.all(pred.n_halted <= bundle.upper_bounds["halted"] + 1e-12)
+            assert np.all(pred.n_moving >= bundle.lower_bounds["moving"] - 1e-12)
+            assert np.all(pred.n_halted + pred.n_moving <= lane_cap + 1e-12)
+            assert np.all(pred.down_occ >= bundle.lower_bounds["down_occ"] - 1e-12)
+            assert np.all(pred.down_occ <= 100.0 + 1e-12)
+            assert len(pred.to_q_eff_map()) == len(bundle.lane_ids)
+            assert len(pred.to_down_occ_map()) == len(bundle.lane_ids)
+            np.testing.assert_array_equal(
+                pred.q_eff,
+                reconstruct_effective_lane_demand(pred.n_halted, pred.n_moving, bundle.lane_lengths),
             )
-        pred = est.predict(bundle)
-        lane_cap = bundle.lane_lengths / 7.5
-        assert np.all(pred.n_halted >= bundle.lower_bounds["halted"] - 1e-12)
-        assert np.all(pred.n_halted <= bundle.upper_bounds["halted"] + 1e-12)
-        assert np.all(pred.n_moving >= bundle.lower_bounds["moving"] - 1e-12)
-        assert np.all(
-            pred.n_moving
-            <= np.maximum(bundle.lower_bounds["moving"], lane_cap - pred.n_halted) + 1e-12
-        )
-        assert np.all(pred.down_occ >= bundle.lower_bounds["down_occ"] - 1e-12)
-        assert np.all(pred.down_occ <= 100.0 + 1e-12)
-        assert len(pred.to_q_eff_map()) == len(bundle.lane_ids)
-        assert len(pred.to_down_occ_map()) == len(bundle.lane_ids)
 
-        for m in ("q_eff", "down_occ"):
-            dense_est.adapters_[m] = type(dense_est.adapters_[m])(
-                mechanism=m, a=1.0, b=sign * 1e6
-            )
-        d_pred = dense_est.predict(bundle)
-        assert np.all(d_pred.down_occ >= bundle.lower_bounds["down_occ"] - 1e-12)
-        assert np.all(d_pred.down_occ <= 100.0 + 1e-12)
-        assert np.all(np.isfinite(d_pred.q_eff))
+
+@pytest.mark.parametrize("estimator_type", [FactoredLatentQueueEstimator, DenseH2OLatentQueueEstimator])
+def test_joint_capacity_reserves_moving_lower_bound(estimator_type) -> None:
+    dataset = _make_synthetic_dataset(np.random.default_rng(17), 16)
+    est = estimator_type(max_iter=1).fit(dataset)
+    dataset["lane_lengths"][:] = 75.0
+    dataset["ub_halted"][:] = 10.0
+    dataset["lb_moving"][:] = 2.0
+    est.adapters_["halted"] = model_mod.EmpiricalBayesMechanismAdapter("halted", b=1e6)
+
+    pred = est.predict(_dataset_to_bundle(dataset))
+
+    np.testing.assert_array_equal(pred.n_halted, np.full(16, 8.0))
+    np.testing.assert_array_equal(pred.n_halted + pred.n_moving, np.full(16, 10.0))
 
 
 def test_domain_balanced_weights_and_nested_vs_flat_dataset_parity() -> None:
@@ -544,6 +554,65 @@ def test_empirical_bayes_adaptation_shrinkage_and_improvement() -> None:
         assert audit_noise[m]["oof_mse_after"] <= audit_noise[m]["oof_mse_before"] + 1e-12
 
 
+def test_moving_oof_isolated_from_held_out_halted_labels(monkeypatch: pytest.MonkeyPatch) -> None:
+    dataset = _make_synthetic_dataset(np.random.default_rng(23), 12)
+    est = FactoredLatentQueueEstimator(max_iter=1, shrinkage_grid=(1.0,)).fit(dataset)
+    dataset["seed_ids"][:] = [2027] * 4 + [3037] * 8
+    held_out = dataset["seed_ids"] == 2027
+    dataset["lane_lengths"][:] = 75.0
+    dataset["ub_halted"][:] = 10.0
+    dataset["lb_halted"][:] = 0.0
+    dataset["anchor_halted"][:] = 0.0
+    dataset["y_halted"][:] = 2.0
+    dataset["lb_moving"][:] = 2.0
+    dataset["anchor_moving"][:] = np.where(held_out, 9.0, 2.0)
+    dataset["y_moving"][:] = np.where(held_out, 8.0, 2.0)
+    monkeypatch.setattr(
+        est,
+        "_predict_raw_source_residuals",
+        lambda *_: {mechanism: np.zeros(12) for mechanism in model_mod.MECHANISM_KEYS},
+    )
+
+    moving_folds: list[tuple[np.ndarray, np.ndarray, float]] = []
+    original_fit = model_mod.fit_empirical_bayes_mechanism_adapter
+    original_clip = np.clip
+
+    def record_moving_bounds(**kwargs):
+        if kwargs["mechanism"] != "moving":
+            return original_fit(**kwargs)
+
+        held_out_target = kwargs["y_true"][held_out]
+        held_out_predictions: list[np.ndarray] = []
+
+        def record_validation_projection(*args, **clip_kwargs):
+            projected = original_clip(*args, **clip_kwargs)
+            if projected.shape == held_out_target.shape:
+                held_out_predictions.append(projected)
+            return projected
+
+        with monkeypatch.context() as patch:
+            patch.setattr(model_mod.np, "clip", record_validation_projection)
+            adapter = original_fit(**kwargs)
+
+        # Only this validation fold has four rows, and the fixture tries one lambda.
+        [validation_pred] = held_out_predictions
+        score = float(np.mean((validation_pred - held_out_target) ** 2))
+        moving_folds.append((kwargs["ub"][held_out], kwargs["refit_upper_bound"][held_out], score))
+        return adapter
+
+    monkeypatch.setattr(model_mod, "fit_empirical_bayes_mechanism_adapter", record_moving_bounds)
+    est.adapt_few_shot(dataset)
+    dataset["y_halted"][held_out] = 5.0
+    est.adapt_few_shot(dataset)
+
+    (oof_before, refit_before, score_before), (oof_after, refit_after, score_after) = moving_folds
+    np.testing.assert_array_equal(oof_before, oof_after)
+    assert np.all(refit_before > refit_after)
+    assert np.all(oof_before < dataset["anchor_moving"][held_out])
+    assert score_before > 0.0
+    assert score_before == score_after
+
+
 def test_matched_controls_determinism_and_factored_advantage() -> None:
     rng = np.random.default_rng(31415)
     src_ds = _make_synthetic_dataset(rng, 800)
@@ -567,6 +636,10 @@ def test_matched_controls_determinism_and_factored_advantage() -> None:
 
     dense = DenseH2OLatentQueueEstimator().fit(src_ds, random_state=42)
     p_dense = dense.predict(bundle)
+    assert dense.models_.keys() == cfcmt_1.models_.keys()
+    for mechanism, head in dense.models_.items():
+        assert head.n_features_in_ == src_ds["X_dense"].shape[1]
+        assert head.get_params() == cfcmt_1.models_[mechanism].get_params()
 
     tgt_only = TargetOnlyLatentQueueEstimator()
     tgt_only.adapt_few_shot(src_ds)
@@ -688,6 +761,53 @@ def test_oracle_gp_and_cons_gp_bit_for_bit_parity() -> None:
             config=AnalyticalPressureConfig(law="exact_gp"),
         )
         assert cons_got == cons_expected
+
+
+def test_oracle_gp_shared_inlet_uses_only_green_movement_exits() -> None:
+    lane_ids = ("inlet", "busy_exit", "clear_exit")
+    info = _MockTlsInfo(
+        tls_id="T0",
+        controlled_links=((('inlet', 'busy_exit', 0),), (('inlet', 'clear_exit', 0),)),
+        incoming_lanes=("inlet",),
+    )
+    executor = _MockExecutor(("Gr", "rG"))
+    sumo_api = _MockSumoApi(
+        lane=_MockLaneApi(
+            lengths=dict.fromkeys(lane_ids, 100.0),
+            speeds=dict.fromkeys(lane_ids, 10.0),
+            halted={"inlet": 4.0, "busy_exit": 8.0, "clear_exit": 0.0},
+            vehs={"inlet": 6.0, "busy_exit": 10.0, "clear_exit": 0.0},
+            occ={"inlet": 30.0, "busy_exit": 80.0, "clear_exit": 0.0},
+        ),
+        trafficlight=_MockTlsApi({"T0": "Gr"}),
+        vehicle=_MockVehApi({}, {}),
+    )
+    observer = _MockObserver(
+        p_cv=1.0,
+        incoming_lanes=lane_ids,
+        in_to_out_lanes={"inlet": ("busy_exit", "clear_exit")},
+        observations={},
+    )
+    labels, q_eff, out_occ, out_q = _query_ground_truth_lane_arrays(
+        sumo_api, info.incoming_lanes, observer.in_to_out_lanes
+    )
+    assert out_occ == {"busy_exit": 80.0, "clear_exit": 0.0}
+    assert out_q == {"busy_exit": 13.5, "clear_exit": 0.0}
+    assert labels["down_occ"].tolist() == [40.0]
+
+    expected = _oracle_gp_phase(sumo_api, info, executor, mode="oracle_gp")
+    assert expected == "rG"
+    for by_out_lane in (None, True):
+        actual = select_phase_from_lane_estimates(
+            info=info, executor=executor, observer=observer, lane_q_eff=q_eff,
+            lane_down_occ=out_occ, lane_down_q=out_q, downstream_by_out_lane=by_out_lane,
+        )
+        assert actual == expected
+
+    assert select_phase_from_lane_estimates(
+        info=info, executor=executor, observer=observer, lane_q_eff=q_eff,
+        lane_down_occ={"inlet": 40.0},
+    ) == "Gr"
 
 
 def test_spillback_gp_and_max_pressure_and_hysteresis_laws() -> None:

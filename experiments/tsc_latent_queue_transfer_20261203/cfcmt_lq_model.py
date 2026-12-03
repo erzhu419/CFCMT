@@ -127,31 +127,21 @@ def _build_two_fold_masks(
     n_samples: int,
     group_ids: Sequence[Any] | np.ndarray | None,
 ) -> list[tuple[np.ndarray, np.ndarray]]:
-    """Construct deterministic 2-fold (train_mask, val_mask) splits by group/seed or index."""
-    if n_samples < 2:
-        return []
-
+    """Construct deterministic seed folds, or use row folds for ungrouped data."""
     if group_ids is not None:
         g_arr = np.asarray(group_ids)
-        if g_arr.shape[0] != n_samples:
+        if g_arr.shape != (n_samples,):
             raise ValueError(
-                f"group_ids length ({g_arr.shape[0]}) != n_samples ({n_samples})"
+                f"group_ids must contain one seed per row (expected {n_samples}, got shape {g_arr.shape})."
             )
-        # Preserve deterministic sort order across strings/ints
         uniq = sorted({g.item() if hasattr(g, "item") else g for g in g_arr}, key=str)
-        if len(uniq) >= 2:
-            fold0_groups = set(uniq[0::2])
-            val0 = np.array(
-                [
-                    (g.item() if hasattr(g, "item") else g) in fold0_groups
-                    for g in g_arr
-                ],
-                dtype=bool,
-            )
-            val1 = ~val0
-            if np.any(val0) and np.any(val1):
-                return [(~val0, val0), (~val1, val1)]
+        if len(uniq) < 2:
+            raise ValueError("Seed OOF CV requires at least two unique group_ids (seeds).")
+        val0 = np.isin(g_arr, np.asarray(uniq[0::2], dtype=g_arr.dtype))
+        return [(~val0, val0), (val0, ~val0)]
 
+    if n_samples < 2:
+        return []
     mid = n_samples // 2
     val0 = np.zeros(n_samples, dtype=bool)
     val0[:mid] = True
@@ -169,6 +159,7 @@ def fit_empirical_bayes_mechanism_adapter(
     ub: np.ndarray,
     group_ids: Sequence[Any] | np.ndarray | None = None,
     shrinkage_grid: Sequence[float] = DEFAULT_SHRINKAGE_GRID,
+    refit_upper_bound: np.ndarray | None = None,
 ) -> EmpiricalBayesMechanismAdapter:
     """Select shrinkage `lambda` via 2-fold OOF sandwiched MSE and refit on full target sample."""
     d = np.asarray(delta_src, dtype=np.float64).ravel()
@@ -225,6 +216,9 @@ def fit_empirical_bayes_mechanism_adapter(
             oof_mse_after=mse_before,
         )
 
+    if refit_upper_bound is not None:
+        # The deployment bound comes from the full halted fit after OOF selection.
+        r_target = np.clip(y, lo, np.maximum(lo, refit_upper_bound)) - anc
     a_full, b_full = _solve_ridge_affine_around_identity(d, r_target, best_lam)
     return EmpiricalBayesMechanismAdapter(
         mechanism=mechanism,
@@ -283,23 +277,14 @@ def _extract_array_field(
 def _unpack_supervised_dataset(
     dataset: Mapping[str, Any],
     *,
-    need_mechanisms: bool = True,
-    need_dense: bool = False,
+    feature_names: Sequence[str],
 ) -> dict[str, Any]:
     """Normalize flat `.npz` or nested dict datasets into a canonical dictionary."""
-    out: dict[str, Any] = {}
-    n_rows: int | None = None
-
-    if need_mechanisms:
-        out["X_halted"] = np.asarray(dataset["X_halted"], dtype=np.float64)
-        out["X_moving"] = np.asarray(dataset["X_moving"], dtype=np.float64)
-        out["X_down_occ"] = np.asarray(dataset["X_down_occ"], dtype=np.float64)
-        n_rows = int(out["X_halted"].shape[0])
-
-    if need_dense:
-        out["X_dense"] = np.asarray(dataset["X_dense"], dtype=np.float64)
-        if n_rows is None:
-            n_rows = int(out["X_dense"].shape[0])
+    out: dict[str, Any] = {
+        name: np.asarray(dataset[name], dtype=np.float64)
+        for name in dict.fromkeys(feature_names)
+    }
+    n_rows = int(out[feature_names[0]].shape[0])
 
     for m in MECHANISM_KEYS:
         out[f"anchor_{m}"] = _extract_array_field(
@@ -308,9 +293,6 @@ def _unpack_supervised_dataset(
         out[f"y_{m}"] = _extract_array_field(
             dataset, (f"y_{m}",), ("targets", "y"), m, required=True
         ).ravel()
-        if n_rows is None:
-            n_rows = int(out[f"y_{m}"].shape[0])
-
         lb_val = _extract_array_field(
             dataset,
             (f"lb_{m}", f"lower_bound_{m}"),
@@ -335,28 +317,12 @@ def _unpack_supervised_dataset(
         out[f"lb_{m}"] = lb_val.ravel()
         out[f"ub_{m}"] = ub_val.ravel()
 
-    assert n_rows is not None
     if "lane_lengths" in dataset and dataset["lane_lengths"] is not None:
         out["lane_lengths"] = np.asarray(
             dataset["lane_lengths"], dtype=np.float64
         ).ravel()
     else:
         out["lane_lengths"] = np.maximum(out["ub_halted"] * JAM_SPACING_M, 5.0)
-
-    y_q_eff = _extract_array_field(
-        dataset,
-        ("y_q_eff",),
-        ("targets", "y"),
-        "q_eff",
-        required=False,
-        default=None,
-    )
-    if y_q_eff is not None:
-        out["y_q_eff"] = y_q_eff.ravel()
-    else:
-        out["y_q_eff"] = reconstruct_effective_lane_demand(
-            out["y_halted"], out["y_moving"], out["lane_lengths"]
-        )
 
     domains = None
     for dk in ("domain_ids", "domains", "sample_domains"):
@@ -398,6 +364,8 @@ def _make_hgb_regressor(
 class FactoredLatentQueueEstimator:
     """CFCMT-LQ: Causal-factored residual mechanism estimator + sandwich projection."""
 
+    _feature_names = ("X_halted", "X_moving", "X_down_occ")
+
     def __init__(
         self,
         *,
@@ -429,7 +397,7 @@ class FactoredLatentQueueEstimator:
     ) -> FactoredLatentQueueEstimator:
         seed_offsets = {"halted": 0, "moving": 101, "down_occ": 202}
         self.models_ = {}
-        for m in MECHANISM_KEYS:
+        for m, feature_name in zip(MECHANISM_KEYS, self._feature_names):
             reg = _make_hgb_regressor(
                 max_iter=self.max_iter,
                 learning_rate=self.learning_rate,
@@ -438,7 +406,7 @@ class FactoredLatentQueueEstimator:
                 l2_regularization=self.l2_regularization,
                 random_state=int(random_state) + seed_offsets[m],
             )
-            reg.fit(data[f"X_{m}"], residuals[m], sample_weight=weights)
+            reg.fit(data[feature_name], residuals[m], sample_weight=weights)
             self.models_[m] = reg
 
         self.adapters_ = {
@@ -454,9 +422,7 @@ class FactoredLatentQueueEstimator:
         sample_domains: Sequence[str] | None = None,
         random_state: int = 42,
     ) -> FactoredLatentQueueEstimator:
-        data = _unpack_supervised_dataset(
-            dataset, need_mechanisms=True, need_dense=False
-        )
+        data = _unpack_supervised_dataset(dataset, feature_names=self._feature_names)
         domains = sample_domains if sample_domains is not None else data["domains"]
         weights = compute_domain_balanced_weights(data["n_rows"], domains)
         residuals = {
@@ -479,6 +445,10 @@ class FactoredLatentQueueEstimator:
     ) -> dict[str, np.ndarray]:
         if not self.is_fitted_:
             raise RuntimeError("Estimator must be fit() before calling predict().")
+        if not getattr(self, "models_", None):
+            raise RuntimeError(
+                f"{type(self).__name__} checkpoint has no fitted mechanism heads. Refit the estimator."
+            )
         n_rows = int(X_halted.shape[0])
         if n_rows == 0:
             return {m: np.zeros(0, dtype=np.float64) for m in MECHANISM_KEYS}
@@ -496,7 +466,7 @@ class FactoredLatentQueueEstimator:
 
     def predict(self, bundle: LaneFeatureBundle) -> LaneStatePrediction:
         raw_res = self._predict_raw_source_residuals(
-            bundle.X_halted, bundle.X_moving, bundle.X_down_occ
+            *(getattr(bundle, name) for name in self._feature_names)
         )
         cal_res = {
             m: (
@@ -507,21 +477,21 @@ class FactoredLatentQueueEstimator:
             for m in MECHANISM_KEYS
         }
 
-        lb_h = np.asarray(bundle.lower_bounds["halted"], dtype=np.float64)
-        ub_h = np.maximum(
-            np.asarray(bundle.upper_bounds["halted"], dtype=np.float64), lb_h
-        )
-        anc_h = np.asarray(bundle.anchors["halted"], dtype=np.float64)
-        n_halted = np.clip(anc_h + cal_res["halted"], lb_h, ub_h)
-
         lane_lengths = np.maximum(
             np.asarray(bundle.lane_lengths, dtype=np.float64), 5.0
         )
-        lane_cap = lane_lengths / JAM_SPACING_M
-        lb_m = np.asarray(bundle.lower_bounds["moving"], dtype=np.float64)
-        ub_m_coupled = np.maximum(lb_m, lane_cap - n_halted)
-        anc_m = np.asarray(bundle.anchors["moving"], dtype=np.float64)
-        n_moving = np.clip(anc_m + cal_res["moving"], lb_m, ub_m_coupled)
+        lb_halted = np.asarray(bundle.lower_bounds["halted"], dtype=np.float64)
+        lb_moving = np.asarray(bundle.lower_bounds["moving"], dtype=np.float64)
+        ub_halted = np.minimum(bundle.upper_bounds["halted"], lane_lengths / JAM_SPACING_M)
+        ub_halted_eff = np.maximum(lb_halted, ub_halted - lb_moving)
+        n_halted = np.clip(
+            bundle.anchors["halted"] + cal_res["halted"], lb_halted, ub_halted_eff
+        )
+        n_moving = np.clip(
+            bundle.anchors["moving"] + cal_res["moving"],
+            lb_moving,
+            np.maximum(lb_moving, ub_halted - n_halted),
+        )
 
         lb_d = np.clip(
             np.asarray(bundle.lower_bounds["down_occ"], dtype=np.float64), 0.0, 100.0
@@ -549,54 +519,82 @@ class FactoredLatentQueueEstimator:
         *,
         group_ids: Sequence[Any] | None = None,
     ) -> dict[str, Any]:
-        """Fit Empirical-Bayes affine adapters per causal mechanism via 2-fold OOF."""
+        """Fit Empirical-Bayes affine adapters per mechanism via 2-fold OOF."""
         if not self.is_fitted_:
             raise RuntimeError(
-                "FactoredLatentQueueEstimator must be fit() on source data before adapt_few_shot()."
+                f"{type(self).__name__} must be fit() on source data before adapt_few_shot()."
             )
-        data = _unpack_supervised_dataset(
-            target_dataset, need_mechanisms=True, need_dense=False
-        )
+        data = _unpack_supervised_dataset(target_dataset, feature_names=self._feature_names)
         groups = group_ids if group_ids is not None else data["groups"]
+        groups = np.asarray(groups) if groups is not None else None
+        folds = _build_two_fold_masks(data["n_rows"], groups)
         raw_res = self._predict_raw_source_residuals(
-            data["X_halted"], data["X_moving"], data["X_down_occ"]
+            *(data[name] for name in self._feature_names)
         )
 
-        # 1. Halted queue mechanism
-        lb_h = data["lb_halted"]
-        ub_h = np.maximum(data["ub_halted"], lb_h)
+        lb_halted = data["lb_halted"]
+        lb_moving = data["lb_moving"]
+        lane_cap = np.maximum(data["lane_lengths"], 5.0) / JAM_SPACING_M
+        ub_halted = np.minimum(data["ub_halted"], lane_cap)
+        ub_halted_eff = np.maximum(lb_halted, ub_halted - lb_moving)
+        anchor_halted = data["anchor_halted"]
+        y_halted = data["y_halted"]
+        delta_halted = raw_res["halted"]
+
+        # Tune and fit each halted adapter using only that moving fold's training rows.
+        oof_halted_pred = np.clip(anchor_halted + delta_halted, lb_halted, ub_halted_eff)
+        for train, val in folds:
+            train_groups = groups[train] if groups is not None else None
+            if train_groups is not None and len(set(train_groups.tolist())) == 1:
+                # A single training seed cannot support inner seed CV.
+                a, b = _solve_ridge_affine_around_identity(
+                    delta_halted[train],
+                    y_halted[train] - anchor_halted[train],
+                    self.shrinkage_grid[0],
+                )
+                delta_val = a * delta_halted[val] + b
+            else:
+                fold_adapter = fit_empirical_bayes_mechanism_adapter(
+                    mechanism="halted",
+                    delta_src=delta_halted[train],
+                    anchor=anchor_halted[train],
+                    y_true=y_halted[train],
+                    lb=lb_halted[train],
+                    ub=ub_halted_eff[train],
+                    group_ids=train_groups,
+                    shrinkage_grid=self.shrinkage_grid,
+                )
+                delta_val = fold_adapter.transform(delta_halted[val])
+            oof_halted_pred[val] = np.clip(
+                anchor_halted[val] + delta_val, lb_halted[val], ub_halted_eff[val]
+            )
+
         adapter_h = fit_empirical_bayes_mechanism_adapter(
             mechanism="halted",
-            delta_src=raw_res["halted"],
-            anchor=data["anchor_halted"],
-            y_true=data["y_halted"],
-            lb=lb_h,
-            ub=ub_h,
+            delta_src=delta_halted,
+            anchor=anchor_halted,
+            y_true=y_halted,
+            lb=lb_halted,
+            ub=ub_halted_eff,
             group_ids=groups,
             shrinkage_grid=self.shrinkage_grid,
         )
         n_halted_cal = np.clip(
-            data["anchor_halted"] + adapter_h.transform(raw_res["halted"]),
-            lb_h,
-            ub_h,
+            anchor_halted + adapter_h.transform(delta_halted), lb_halted, ub_halted_eff
         )
 
-        # 2. Moving demand mechanism (coupled upper bound `max(lb_m, lane_cap - n_halted)`)
-        lane_cap = np.maximum(data["lane_lengths"], 5.0) / JAM_SPACING_M
-        lb_m = data["lb_moving"]
-        ub_m = np.maximum(lb_m, lane_cap - n_halted_cal)
         adapter_m = fit_empirical_bayes_mechanism_adapter(
             mechanism="moving",
             delta_src=raw_res["moving"],
             anchor=data["anchor_moving"],
             y_true=data["y_moving"],
-            lb=lb_m,
-            ub=ub_m,
+            lb=lb_moving,
+            ub=np.maximum(lb_moving, ub_halted - oof_halted_pred),
             group_ids=groups,
             shrinkage_grid=self.shrinkage_grid,
+            refit_upper_bound=np.maximum(lb_moving, ub_halted - n_halted_cal),
         )
 
-        # 3. Downstream occupancy mechanism
         lb_d = np.clip(data["lb_down_occ"], 0.0, 100.0)
         ub_d = np.full_like(lb_d, 100.0)
         adapter_d = fit_empirical_bayes_mechanism_adapter(
@@ -623,204 +621,10 @@ class FactoredLatentQueueEstimator:
         }
 
 
-class DenseH2OLatentQueueEstimator:
-    """Matched monolithic non-factored baseline (`Dense-H2O-LQ`) on `X_dense`."""
+class DenseH2OLatentQueueEstimator(FactoredLatentQueueEstimator):
+    """Capacity-matched Dense-H2O-LQ with the full feature matrix at each head."""
 
-    def __init__(
-        self,
-        *,
-        max_iter: int = 150,
-        learning_rate: float = 0.05,
-        max_leaf_nodes: int = 31,
-        min_samples_leaf: int = 40,
-        l2_regularization: float = 10.0,
-        shrinkage_grid: Sequence[float] = DEFAULT_SHRINKAGE_GRID,
-    ) -> None:
-        self.max_iter = int(max_iter)
-        self.learning_rate = float(learning_rate)
-        self.max_leaf_nodes = int(max_leaf_nodes)
-        self.min_samples_leaf = int(min_samples_leaf)
-        self.l2_regularization = float(l2_regularization)
-        self.shrinkage_grid = tuple(float(x) for x in shrinkage_grid)
-
-        self.q_eff_model_: HistGradientBoostingRegressor | None = None
-        self.down_occ_model_: HistGradientBoostingRegressor | None = None
-        self.adapters_: dict[str, EmpiricalBayesMechanismAdapter] = {}
-        self.is_fitted_: bool = False
-
-    def fit(
-        self,
-        dataset: Mapping[str, Any],
-        *,
-        sample_domains: Sequence[str] | None = None,
-        random_state: int = 42,
-    ) -> DenseH2OLatentQueueEstimator:
-        data = _unpack_supervised_dataset(
-            dataset, need_mechanisms=False, need_dense=True
-        )
-        domains = sample_domains if sample_domains is not None else data["domains"]
-        weights = compute_domain_balanced_weights(data["n_rows"], domains)
-
-        anchor_q_eff = reconstruct_effective_lane_demand(
-            data["anchor_halted"], data["anchor_moving"], data["lane_lengths"]
-        )
-        res_q_eff = data["y_q_eff"] - anchor_q_eff
-        res_down = data["y_down_occ"] - data["anchor_down_occ"]
-
-        self.q_eff_model_ = _make_hgb_regressor(
-            max_iter=self.max_iter,
-            learning_rate=self.learning_rate,
-            max_leaf_nodes=self.max_leaf_nodes,
-            min_samples_leaf=self.min_samples_leaf,
-            l2_regularization=self.l2_regularization,
-            random_state=int(random_state),
-        )
-        self.q_eff_model_.fit(data["X_dense"], res_q_eff, sample_weight=weights)
-
-        self.down_occ_model_ = _make_hgb_regressor(
-            max_iter=self.max_iter,
-            learning_rate=self.learning_rate,
-            max_leaf_nodes=self.max_leaf_nodes,
-            min_samples_leaf=self.min_samples_leaf,
-            l2_regularization=self.l2_regularization,
-            random_state=int(random_state) + 202,
-        )
-        self.down_occ_model_.fit(data["X_dense"], res_down, sample_weight=weights)
-
-        self.adapters_ = {
-            "q_eff": EmpiricalBayesMechanismAdapter(mechanism="q_eff"),
-            "down_occ": EmpiricalBayesMechanismAdapter(mechanism="down_occ"),
-        }
-        self.is_fitted_ = True
-        return self
-
-    def predict(self, bundle: LaneFeatureBundle) -> LaneStatePrediction:
-        if not self.is_fitted_ or self.q_eff_model_ is None or self.down_occ_model_ is None:
-            raise RuntimeError("DenseH2OLatentQueueEstimator must be fit() before predict().")
-
-        n_lanes = int(bundle.X_dense.shape[0])
-        if n_lanes == 0:
-            z = np.zeros(0, dtype=np.float64)
-            return LaneStatePrediction(z, z, z, z, lane_ids=())
-
-        lane_lengths = np.maximum(
-            np.asarray(bundle.lane_lengths, dtype=np.float64), 5.0
-        )
-        lane_cap = lane_lengths / JAM_SPACING_M
-
-        lb_h = np.asarray(bundle.lower_bounds["halted"], dtype=np.float64)
-        ub_h = np.maximum(
-            np.asarray(bundle.upper_bounds["halted"], dtype=np.float64), lb_h
-        )
-        anc_h = np.clip(
-            np.asarray(bundle.anchors["halted"], dtype=np.float64), lb_h, ub_h
-        )
-
-        lb_m = np.asarray(bundle.lower_bounds["moving"], dtype=np.float64)
-        ub_m_at_anc = np.maximum(lb_m, lane_cap - anc_h)
-        anc_m = np.clip(
-            np.asarray(bundle.anchors["moving"], dtype=np.float64), lb_m, ub_m_at_anc
-        )
-
-        anchor_q_eff = reconstruct_effective_lane_demand(anc_h, anc_m, lane_lengths)
-        lb_q_eff = reconstruct_effective_lane_demand(lb_h, lb_m, lane_lengths)
-        ub_q_eff = np.maximum(
-            lb_q_eff,
-            reconstruct_effective_lane_demand(
-                ub_h, np.maximum(lb_m, lane_cap - ub_h), lane_lengths
-            ),
-        )
-
-        raw_dq = np.asarray(self.q_eff_model_.predict(bundle.X_dense), dtype=np.float64)
-        cal_dq = self.adapters_["q_eff"].transform(raw_dq)
-        q_eff = np.clip(anchor_q_eff + cal_dq, lb_q_eff, ub_q_eff)
-
-        lb_d = np.clip(
-            np.asarray(bundle.lower_bounds["down_occ"], dtype=np.float64), 0.0, 100.0
-        )
-        ub_d = np.full_like(lb_d, 100.0)
-        anc_d = np.asarray(bundle.anchors["down_occ"], dtype=np.float64)
-        raw_dd = np.asarray(
-            self.down_occ_model_.predict(bundle.X_dense), dtype=np.float64
-        )
-        cal_dd = self.adapters_["down_occ"].transform(raw_dd)
-        down_occ = np.clip(anc_d + cal_dd, lb_d, ub_d)
-
-        # Provide sandwiched component estimates consistent with anchors
-        delta_h_approx = (q_eff - anchor_q_eff) / 1.35
-        n_halted = np.clip(anc_h + delta_h_approx, lb_h, ub_h)
-        n_moving = np.clip(anc_m, lb_m, np.maximum(lb_m, lane_cap - n_halted))
-
-        return LaneStatePrediction(
-            n_halted=n_halted,
-            n_moving=n_moving,
-            down_occ=down_occ,
-            q_eff=q_eff,
-            lane_ids=tuple(bundle.lane_ids),
-        )
-
-    def adapt_few_shot(
-        self,
-        target_dataset: Mapping[str, Any],
-        *,
-        group_ids: Sequence[Any] | None = None,
-    ) -> dict[str, Any]:
-        if not self.is_fitted_ or self.q_eff_model_ is None or self.down_occ_model_ is None:
-            raise RuntimeError(
-                "DenseH2OLatentQueueEstimator must be fit() before adapt_few_shot()."
-            )
-        data = _unpack_supervised_dataset(
-            target_dataset, need_mechanisms=False, need_dense=True
-        )
-        groups = group_ids if group_ids is not None else data["groups"]
-        lane_lengths = np.maximum(data["lane_lengths"], 5.0)
-        lane_cap = lane_lengths / JAM_SPACING_M
-        lb_h = data["lb_halted"]
-        ub_h = np.maximum(data["ub_halted"], lb_h)
-        lb_m = data["lb_moving"]
-
-        anchor_q_eff = reconstruct_effective_lane_demand(
-            data["anchor_halted"], data["anchor_moving"], lane_lengths
-        )
-        lb_q_eff = reconstruct_effective_lane_demand(lb_h, lb_m, lane_lengths)
-        ub_q_eff = np.maximum(
-            lb_q_eff,
-            reconstruct_effective_lane_demand(
-                ub_h, np.maximum(lb_m, lane_cap - ub_h), lane_lengths
-            ),
-        )
-        raw_dq = np.asarray(
-            self.q_eff_model_.predict(data["X_dense"]), dtype=np.float64
-        )
-        adapter_q = fit_empirical_bayes_mechanism_adapter(
-            mechanism="q_eff",
-            delta_src=raw_dq,
-            anchor=anchor_q_eff,
-            y_true=data["y_q_eff"],
-            lb=lb_q_eff,
-            ub=ub_q_eff,
-            group_ids=groups,
-            shrinkage_grid=self.shrinkage_grid,
-        )
-
-        lb_d = np.clip(data["lb_down_occ"], 0.0, 100.0)
-        ub_d = np.full_like(lb_d, 100.0)
-        raw_dd = np.asarray(
-            self.down_occ_model_.predict(data["X_dense"]), dtype=np.float64
-        )
-        adapter_d = fit_empirical_bayes_mechanism_adapter(
-            mechanism="down_occ",
-            delta_src=raw_dd,
-            anchor=data["anchor_down_occ"],
-            y_true=data["y_down_occ"],
-            lb=lb_d,
-            ub=ub_d,
-            group_ids=groups,
-            shrinkage_grid=self.shrinkage_grid,
-        )
-        self.adapters_ = {"q_eff": adapter_q, "down_occ": adapter_d}
-        mech_dict = {k: v.to_dict() for k, v in self.adapters_.items()}
-        return {"n_samples": int(data["n_rows"]), "mechanisms": mech_dict, **mech_dict}
+    _feature_names = ("X_dense",) * len(MECHANISM_KEYS)
 
 
 class TargetOnlyLatentQueueEstimator(FactoredLatentQueueEstimator):
@@ -854,9 +658,7 @@ class SourcePlaceboLatentQueueEstimator(FactoredLatentQueueEstimator):
         sample_domains: Sequence[str] | None = None,
         random_state: int = 42,
     ) -> SourcePlaceboLatentQueueEstimator:
-        data = _unpack_supervised_dataset(
-            dataset, need_mechanisms=True, need_dense=False
-        )
+        data = _unpack_supervised_dataset(dataset, feature_names=self._feature_names)
         n_rows = data["n_rows"]
         domains = sample_domains if sample_domains is not None else data["domains"]
         weights = compute_domain_balanced_weights(n_rows, domains)
@@ -952,19 +754,27 @@ def _resolve_movement_downstream_value(
     """Resolve downstream metric from either incoming-lane-keyed or outgoing-lane-keyed dict."""
     if not outs or value_map is None:
         return None
-    if prefer_out_lanes:
-        out_vals = [float(value_map[o]) for o in outs if o in value_map]
-        if out_vals:
-            return float(np.mean(out_vals))
-        if in_lane in value_map:
-            return float(value_map[in_lane])
-        return None
-    if in_lane in value_map:
+    if not prefer_out_lanes and in_lane in value_map:
         return float(value_map[in_lane])
     out_vals = [float(value_map[o]) for o in outs if o in value_map]
-    if out_vals:
-        return float(np.mean(out_vals))
-    return None
+    return float(np.mean(out_vals)) if out_vals else None
+
+
+def _green_lane_exits(info: Any, state: str) -> dict[str, list[str]]:
+    """Return the unique exits for each green inlet, in controlled-link order."""
+    lane_outs: dict[str, list[str]] = {}
+    for link_idx, char in enumerate(state):
+        if char not in GREEN_CHARS or link_idx >= len(info.controlled_links):
+            continue
+        link_group = info.controlled_links[link_idx]
+        if not link_group or not link_group[0]:
+            continue
+        link = link_group[0]
+        exits = lane_outs.setdefault(str(link[0]), [])
+        out_lane = str(link[1]) if len(link) >= 2 and link[1] else ""
+        if out_lane and out_lane not in exits:
+            exits.append(out_lane)
+    return lane_outs
 
 
 def select_phase_from_lane_estimates(
@@ -976,8 +786,9 @@ def select_phase_from_lane_estimates(
     lane_down_occ: Mapping[str, float],
     lane_down_q: Mapping[str, float] | None = None,
     config: AnalyticalPressureConfig = AnalyticalPressureConfig(),
+    downstream_by_out_lane: bool | None = None,
 ) -> str:
-    """Select feasible signal phase using universal analytical pressure law."""
+    """Select a feasible phase, with explicit downstream keying for overlapping lane IDs."""
     feasible = tuple(str(s) for s in executor.feasible_states_now())
     if len(feasible) == 1:
         return feasible[0]
@@ -1003,22 +814,28 @@ def select_phase_from_lane_estimates(
     if len(candidates) == 1:
         return candidates[0]
 
-    incoming_set: set[str] = set()
-    obs_incoming = getattr(observer, "incoming_lanes", None) if observer is not None else None
-    if obs_incoming:
-        incoming_set.update(str(l) for l in obs_incoming)
-    else:
-        for l in getattr(info, "incoming_lanes", ()):
-            incoming_set.add(str(l))
+    candidate_movements = [(state, _green_lane_exits(info, state)) for state in candidates]
+    if downstream_by_out_lane is None:
+        green_inlets = {lane for _, movements in candidate_movements for lane in movements}
+        green_exits = {
+            lane for _, movements in candidate_movements for exits in movements.values()
+            for lane in exits
+        }
+        incoming = getattr(observer, "incoming_lanes", None) or getattr(info, "incoming_lanes", ())
+        incoming_set = set(map(str, incoming)) | green_inlets
 
-    prefer_out_occ = bool(incoming_set) and any(
-        str(k) not in incoming_set for k in lane_down_occ
-    )
-    prefer_out_q = (
-        lane_down_q is not None
-        and bool(incoming_set)
-        and any(str(k) not in incoming_set for k in lane_down_q)
-    )
+        def uses_outgoing_keys(values: Mapping[str, float] | None) -> bool:
+            if values is None:
+                return False
+            matched_exits = green_exits.intersection(values)
+            return bool(matched_exits) and (
+                bool(matched_exits - incoming_set) or green_inlets.isdisjoint(values)
+            )
+
+        prefer_out_occ = uses_outgoing_keys(lane_down_occ)
+        prefer_out_q = uses_outgoing_keys(lane_down_q)
+    else:
+        prefer_out_occ = prefer_out_q = downstream_by_out_lane
 
     law = str(config.law)
     if law not in {"exact_gp", "spillback_gp", "max_pressure"}:
@@ -1036,54 +853,33 @@ def select_phase_from_lane_estimates(
         else 1.0
     )
 
-    for state in candidates:
-        green_lanes: list[str] = []
-        lane_outs: dict[str, list[str]] = {}
-        for link_idx, char in enumerate(state):
-            if char not in GREEN_CHARS or link_idx >= len(info.controlled_links):
-                continue
-            link_group = info.controlled_links[link_idx]
-            if not link_group or not link_group[0]:
-                continue
-            in_lane = str(link_group[0][0])
-            out_lane = (
-                str(link_group[0][1])
-                if len(link_group[0]) >= 2 and link_group[0][1]
-                else ""
-            )
-            if in_lane not in green_lanes:
-                green_lanes.append(in_lane)
-            if out_lane:
-                lane_outs.setdefault(in_lane, [])
-                if out_lane not in lane_outs[in_lane]:
-                    lane_outs[in_lane].append(out_lane)
-
-        if not green_lanes:
+    for state, lane_outs in candidate_movements:
+        if not lane_outs:
             score = 0.0
         else:
             q_green = 0.0
             down_occ_vals: list[float] = []
             down_q_vals: list[float] = []
 
-            for in_lane in green_lanes:
+            for in_lane, active_outs in lane_outs.items():
                 q_up = float(lane_q_eff.get(in_lane, 0.0))
-                outs = lane_outs.get(in_lane, [])
-                if not outs and observer is not None:
-                    outs = list(getattr(observer, "in_to_out_lanes", {}).get(in_lane, ()))
+                obs_outs = active_outs or getattr(observer, "in_to_out_lanes", {}).get(in_lane, ())
 
                 d_occ = _resolve_movement_downstream_value(
-                    in_lane, outs, lane_down_occ, prefer_out_lanes=prefer_out_occ
+                    in_lane, active_outs if prefer_out_occ else obs_outs,
+                    lane_down_occ, prefer_out_lanes=prefer_out_occ,
                 )
                 if d_occ is not None:
                     down_occ_vals.append(d_occ)
 
                 if w_dq != 0.0:
+                    queue_outs = active_outs if prefer_out_q else obs_outs
                     d_q = _resolve_movement_downstream_value(
-                        in_lane, outs, lane_down_q, prefer_out_lanes=prefer_out_q
+                        in_lane, queue_outs, lane_down_q, prefer_out_lanes=prefer_out_q
                     )
-                    if d_q is None and outs:
+                    if d_q is None and queue_outs:
                         out_q_direct = [
-                            float(lane_q_eff[o]) for o in outs if o in lane_q_eff
+                            float(lane_q_eff[o]) for o in queue_outs if o in lane_q_eff
                         ]
                         if out_q_direct:
                             d_q = float(np.mean(out_q_direct))
@@ -1105,8 +901,9 @@ def select_phase_from_lane_estimates(
                     q_green += q_up
 
             o_down = float(np.mean(down_occ_vals)) if down_occ_vals else 0.0
-            q_down = float(np.sum(down_q_vals)) if down_q_vals else 0.0
-            score = q_green - w_occ * o_down - w_dq * q_down
+            score = q_green - w_occ * o_down
+            if down_q_vals:
+                score -= w_dq * float(np.sum(down_q_vals))
 
         if (
             config.switch_hysteresis != 0.0

@@ -7,11 +7,13 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 from typing import Any
 
 import numpy as np
 import pytest
 
+from experiments.tsc_latent_queue_transfer_20261203 import route_a_pipeline
 from experiments.tsc_latent_queue_transfer_20261203.lane_features import (
     DENSE_FEATURE_NAMES,
     DOWN_OCC_FEATURE_NAMES,
@@ -69,7 +71,8 @@ def _mock_eval_worker(task: dict[str, Any]) -> dict[str, Any]:
         "source_placebo_lq_b0_sagp": 9.0,
     }[pol]
     jitter = float((seed % 17) * 0.25)
-    wait = fam_base + pol_offset + jitter
+    scenario_offset = 50.0 if task["scenario"] == "jinan_3x4_real_2000" else 0.0
+    wait = fam_base + pol_offset + jitter + scenario_offset
     return {
         "family": fam,
         "scenario": str(task["scenario"]),
@@ -142,6 +145,8 @@ def test_data_vs_result_dir_separation_and_hygiene(tmp_path: Path) -> None:
         validate_data_and_result_dirs(r_dir, r_dir)
     with pytest.raises(ValueError, match="nested"):
         validate_data_and_result_dirs(r_dir / "nested_data", r_dir)
+    with pytest.raises(ValueError, match="nested"):
+        validate_data_and_result_dirs(d_dir, d_dir / "nested_results")
 
     (r_dir / "summary.json").write_text('{"ok": true}\n', encoding="utf-8")
     assert audit_result_dir_hygiene(r_dir)["file_count"] == 1
@@ -190,6 +195,12 @@ def test_stats_audit_exact_sign_flip_holm_and_bootstrap() -> None:
     _, ci2, _ = paired_block_sign_flip_and_bootstrap([b1, b2], n_bootstrap=10_000, rng_seed=20261119)
     np.testing.assert_allclose(ci, ci2, atol=1e-12)
 
+    _, _, near_tie_p = paired_block_sign_flip_and_bootstrap([np.array([[1.0], [4e-9]])], n_bootstrap=8)
+    np.testing.assert_array_equal(near_tie_p, [1.0])
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="finite"):
+            paired_block_sign_flip_and_bootstrap([np.array([[bad]])], n_bootstrap=8)
+
     # Full 3-city paired audit + report rendering
     rows = []
     for fam, seeds in (("la", (920101, 920102, 920103)), ("jinan", (920101, 920102, 920103)), ("saltlake", (930101, 930102, 930103))):
@@ -207,6 +218,18 @@ def test_stats_audit_exact_sign_flip_holm_and_bootstrap() -> None:
     assert "## 3-City Equal-Weight Closed-Loop Summary" in md and "`base_a`" in md
 
 
+def test_few_shot_budget_uses_observed_scenario_seed_pairs() -> None:
+    dataset = {
+        "scenario_ids": np.array(["a", "a", "b", "b", "a", "a"]),
+        "seed_ids": np.array([1, 2, 1, 1, 1, 2]),
+        "epoch_sec": np.array([60.0, 359.0, 359.0, 360.0, 360.0, 361.0]),
+    }
+    assert slice_dataset_by_budget_minutes(dataset, 15)["epoch_sec"].tolist() == [60.0, 359.0, 359.0]
+    late = {k: v[3:] for k, v in dataset.items()}
+    with pytest.raises(ValueError, match="No passive rows"):
+        slice_dataset_by_budget_minutes(late, 15)
+
+
 def test_synthetic_fit_adapt_and_mock_eval_end_to_end(tmp_path: Path) -> None:
     d_dir = tmp_path / "server_data"
     r_dir = tmp_path / "compact_results"
@@ -217,11 +240,18 @@ def test_synthetic_fit_adapt_and_mock_eval_end_to_end(tmp_path: Path) -> None:
     np.savez_compressed(ds_dir / "source_passive_p10.npz", **src_ds)
     for idx, fam in enumerate(TARGET_FAMILIES):
         t_ds = _make_synthetic_dataset(n_rows=240, domains=(fam,), seeds=ADAPT_SEEDS, rng_seed=101 + idx, bias_shift=0.8)
+        offset = np.where(t_ds["epoch_sec"] >= 1860.0, 1.25, 50.0)
+        t_ds["cons_gp_estimates"] = np.column_stack([
+            t_ds[f"y_{key}"] + offset for key in ("halted", "moving", "q_eff", "down_occ")
+        ])
         np.savez_compressed(ds_dir / f"target_adapt_{fam}_p10_d-1.npz", **t_ds)
         assert slice_dataset_by_budget_minutes(t_ds, 15)["y_halted"].shape[0] < slice_dataset_by_budget_minutes(t_ds, 60)["y_halted"].shape[0]
 
     fit_summary = run_fit_models(data_dir=d_dir, result_dir=r_dir, p_cv=0.10, adapt_draw_index=-1)
     assert set(fit_summary["by_family"]) == set(TARGET_FAMILIES)
+    for audit in fit_summary["by_family"].values():
+        assert audit["physics_anchor"] != audit["cons_gp_estimator"]
+        assert set(audit["cons_gp_estimator"].values()) == {1.25}
     m_dir = d_dir / "models" / "p10_d-1"
     for expected in ("cfcmt_lq_b0.pkl", "dense_h2o_lq_b0.pkl", "source_placebo_lq_b0.pkl", "cfcmt_lq_fs15m_la.pkl", "cfcmt_lq_fs30m_la.pkl", "cfcmt_lq_fs60m_la.pkl", "target_only_lq_fs30m_la.pkl"):
         assert (m_dir / expected).is_file()
@@ -256,3 +286,71 @@ def test_synthetic_fit_adapt_and_mock_eval_end_to_end(tmp_path: Path) -> None:
     hygiene = audit_result_dir_hygiene(r_dir)
     assert hygiene["total_bytes"] < 500 * 1024
     assert all(not f.endswith((".npz", ".pkl")) for f in hygiene["files"])
+
+
+def test_eval_resume_fingerprints_and_validates_metadata(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    data_dir = tmp_path / "data"
+    model_path = data_dir / "models/p10_d-1/cfcmt_lq_b0.pkl"
+    model_path.parent.mkdir(parents=True)
+    model_path.write_bytes(b"first model")
+    monkeypatch.setattr(route_a_pipeline, "resolve_target_scenarios", lambda **_: {"la_1x4": tmp_path / "la.sumocfg"})
+    law_path = tmp_path / "law.json"
+    law_path.write_text('{"law": "spillback_gp", "spillback_gamma": 0.6}', encoding="utf-8")
+    kwargs = {
+        "data_dir": data_dir, "result_dir": tmp_path / "results", "staged_scenarios_dir": tmp_path,
+        "ext_targets_dir": tmp_path, "workers": 1, "control_law_json": law_path,
+        "policies": ("cfcmt_lq_b0_sagp",), "worker_fn": _mock_eval_worker,
+    }
+    expected = run_eval_closed_loop(**kwargs)["rows"]
+    checkpoints = sorted((data_dir / "eval_ckpts_dev_p10_d-1").glob("*.json"))
+    assert len(checkpoints) == 2 and all(re.search(r"_[0-9a-f]{12}\.json$", p.name) for p in checkpoints)
+
+    saved = json.loads(checkpoints[0].read_text(encoding="utf-8"))
+    saved["row"]["mean_waiting_sec"] = 999.0
+    checkpoints[0].write_text(json.dumps(saved), encoding="utf-8")
+    assert run_eval_closed_loop(**kwargs)["rows"][0]["mean_waiting_sec"] == 999.0
+    saved["metadata"]["p_cv"] = 0.2
+    checkpoints[0].write_text(json.dumps(saved), encoding="utf-8")
+    assert run_eval_closed_loop(**kwargs)["rows"] == expected
+
+    law_path.write_text('{"law": "spillback_gp", "spillback_gamma": 0.8}', encoding="utf-8")
+    run_eval_closed_loop(**kwargs)
+    model_path.write_bytes(b"updated model")
+    run_eval_closed_loop(**kwargs)
+    assert len(list(checkpoints[0].parent.glob("*.json"))) == 6
+
+
+def test_frozen_rl_hooks_into_virgin_holm_comparison(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    scenarios = ("la_1x4", "jinan_3x4_real", "jinan_3x4_real_2000", "saltlake_400s_peak")
+    monkeypatch.setattr(route_a_pipeline, "resolve_target_scenarios", lambda **_: {s: tmp_path / f"{s}.sumocfg" for s in scenarios})
+    monkeypatch.setattr(route_a_pipeline, "target_eval_seeds_for_split", lambda fam, *_a, **_kw: (930101,) if fam == "saltlake" else (920101,))
+    data_dir = tmp_path / "data"
+    model_path = data_dir / "models/p10_d-1/cfcmt_lq_b0.pkl"
+    model_path.parent.mkdir(parents=True)
+    model_path.write_bytes(b"model")
+    matched = [
+        {"scenario": scenario, "seed": seed, "policy": policy, "mean_waiting_sec": 100.0, "system_vehicle_hours": 180.0}
+        for scenario, seed in ((scenarios[0], 920101), (scenarios[1], 920101), (scenarios[3], 930101))
+        for policy in ("mplight_cv_ep16", "transfer_mplight_cv_ep2")
+    ]
+    frozen_path = tmp_path / "frozen.json"
+    frozen_path.write_text(json.dumps({"rows": [
+        *matched,
+        {**matched[0], "seed": 920102},
+        {**matched[0], "scenario": "other_la"},
+        {**matched[0], "policy": "mplight_cv_ep2"},
+        {**matched[0], "p_cv": 0.25},
+    ]}), encoding="utf-8")
+    summary = run_eval_closed_loop(
+        data_dir=data_dir, result_dir=tmp_path / "results", staged_scenarios_dir=tmp_path, ext_targets_dir=tmp_path,
+        eval_split="virgin", frozen_rl_json=frozen_path, workers=1, policies=("cfcmt_lq_b0_gp", "cons_gp"), worker_fn=_mock_eval_worker,
+    )
+    frozen_rows = [row for row in summary["rows"] if "mplight" in row["policy"]]
+    assert len(frozen_rows) == len(matched)
+    comparisons = summary["paired_audits"]["cfcmt_lq_b0_gp"]["comparisons"]
+    assert set(comparisons) == {"cons_gp", "mplight_cv_ep16"}
+    paired_wait = comparisons["mplight_cv_ep16"]["mean_waiting_sec"]
+    matching_scenarios = {row["scenario"] for row in matched}
+    candidate_wait = [row["mean_waiting_sec"] for row in summary["rows"] if row["policy"] == "cfcmt_lq_b0_gp" and row["scenario"] in matching_scenarios]
+    assert paired_wait["mean_diff"] == pytest.approx(np.mean(candidate_wait) - 100.0, abs=1e-4)
+    assert "holm_p" in paired_wait

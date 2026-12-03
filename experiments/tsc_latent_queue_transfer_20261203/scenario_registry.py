@@ -7,7 +7,7 @@ Enforces:
    `DEV_SEEDS`, `VIRGIN_LA_JINAN_SEEDS`, `VIRGIN_SALTLAKE_SEEDS`, and `EXPANDED_VIRGIN_SEEDS`)
    with hard programmatic leak guards.
 3. Strict `--data-dir` (heavy `.npz`/`.pkl`, remote-server-only) vs `--result-dir`
-   (compact `< 500 KB` JSON/Markdown summaries only) storage hygiene.
+   (compact JSON/Markdown summaries only) storage hygiene.
 """
 
 from __future__ import annotations
@@ -80,7 +80,8 @@ VIRGIN_SALTLAKE_SEEDS: tuple[int, ...] = tuple(range(930101, 930111))
 FORBIDDEN_RESULT_SUFFIXES: frozenset[str] = frozenset(
     {".npz", ".npy", ".pkl", ".pickle", ".parquet", ".h5", ".pt", ".pth", ".ckpt"}
 )
-MAX_RESULT_DIR_BYTES_DEFAULT: int = 500 * 1024
+MAX_RESULT_DIR_BYTES_DEFAULT: int = 512 * 1024
+MAX_RESULT_DIR_BYTES_EXPANDED: int = 1024 * 1024
 
 
 def EXPANDED_VIRGIN_SEEDS(family: str = "la", count: int = 20) -> tuple[int, ...]:
@@ -317,16 +318,16 @@ def validate_data_and_result_dirs(
     data_dir: Path,
     result_dir: Path,
 ) -> tuple[Path, Path]:
-    """Ensure `--data-dir` and `--result-dir` are strictly disjoint (neither nested in `--result-dir`)."""
+    """Require disjoint data and result directories."""
     d_abs = Path(data_dir).resolve()
     r_abs = Path(result_dir).resolve()
     if d_abs == r_abs:
         raise ValueError(
             f"--data-dir and --result-dir MUST be separate directories; both resolved to {d_abs}"
         )
-    if r_abs in d_abs.parents:
+    if r_abs.is_relative_to(d_abs) or d_abs.is_relative_to(r_abs):
         raise ValueError(
-            f"--data-dir ({d_abs}) MUST NOT be nested inside --result-dir ({r_abs})!"
+            f"--data-dir ({d_abs}) and --result-dir ({r_abs}) cannot be nested."
         )
     d_abs.mkdir(parents=True, exist_ok=True)
     r_abs.mkdir(parents=True, exist_ok=True)
@@ -337,8 +338,12 @@ def audit_result_dir_hygiene(
     result_dir: Path,
     *,
     max_total_bytes: int = MAX_RESULT_DIR_BYTES_DEFAULT,
+    size_limit_files: Iterable[str] | None = None,
 ) -> dict[str, int | list[str]]:
-    """Verify `--result-dir` contains ZERO heavy binary artifacts and stays `< max_total_bytes`."""
+    """Reject heavy artifacts anywhere and cap the total size of the selected files.
+
+    With no selection, count every file in the result directory.
+    """
     r_abs = Path(result_dir).resolve()
     if not r_abs.exists():
         return {"file_count": 0, "total_bytes": 0, "files": []}
@@ -346,12 +351,14 @@ def audit_result_dir_hygiene(
     forbidden_found: list[str] = []
     file_names: list[str] = []
     total_bytes = 0
+    size_checked_files = set(size_limit_files) if size_limit_files is not None else None
     for item in sorted(r_abs.rglob("*")):
         if not item.is_file():
             continue
         rel = str(item.relative_to(r_abs))
-        file_names.append(rel)
-        total_bytes += int(item.stat().st_size)
+        if size_checked_files is None or rel in size_checked_files:
+            file_names.append(rel)
+            total_bytes += int(item.stat().st_size)
         if item.suffix.lower() in FORBIDDEN_RESULT_SUFFIXES:
             forbidden_found.append(rel)
 

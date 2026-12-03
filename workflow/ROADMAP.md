@@ -38,8 +38,10 @@ At decision epoch $t$ ($\Delta t = 10\text{ s}$), using **strictly causal `Parti
    - *Physical Anchor*: Inverse-penetration moving CV proxy $(n_\ell^{\mathrm{CV}} - h_\ell^{\mathrm{CV}})/p_{\mathrm{CV}}$ smoothed with arrival-rate free-flow occupancy $\hat{\lambda}_{\ell,60}\cdot(L_\ell/v_{\max,\ell})$.
    - *Causal Parents*: Moving/slow CV counts, CV mean speed ratio $\bar{v}_\ell^{\mathrm{CV}}/v_{\max,\ell}$, 60s/300s arrival EMAs, green elapsed age, upstream 1-hop intersection discharge/queue summary, lane free-flow travel time $L_\ell/v_{\max,\ell}$, and $p_{\mathrm{CV}}$.
 3. **Mechanism M2 — Latent Downstream Spillback / Occupancy Residual** $\Delta \hat{O}_{\mathrm{down}}(\ell, t)$:
-   - *Physical Anchor*: Downstream physical occupancy proxy $\min(100, \max(o_{\mathrm{down}}^{\mathrm{CV}}/p_{\mathrm{CV}}, 100 \cdot \hat{q}_{\mathrm{cons,down}} L_{\mathrm{jam}}/L_{\mathrm{down}}))$.
+   - *Physical Anchor*: Downstream physical occupancy proxy $\min(100, \max(o_{\mathrm{down}}^{\mathrm{CV}}/p_{\mathrm{CV}}, 100 \cdot 5.0 \cdot \max(\hat{q}_{\mathrm{sw,down}}, \hat{q}_{\mathrm{cons,down}})/L_{\mathrm{down}}))$ (using 5.0 m vehicle length consistent with SUMO's occupancy definition).
    - *Causal Parents*: Downstream lane CV count, halted/slow CV counts, downstream speed ratio, downstream shockwave & conservation queues, downstream red/green ages, downstream capacity $L_{\mathrm{down}}/L_{\mathrm{jam}}$, downstream intersection total demand, and $p_{\mathrm{CV}}$.
+
+> **Shared Clearance Safety Contract (Consistent with Frozen T-ITS Benchmark)**: All adaptive controllers (both analytical baselines and learned estimators) score candidate phases strictly from `PartialCvObserver` (`p_cv`) telemetry with zero unequipped-vehicle leakage, while sharing the identical `SafePhaseExecutor` safety layer which checks internal junction lane occupancy solely for all-red clearance extension (never phase scoring).
 
 ### 2.3 Physical Sandwich Projection (Zero-Collapse Safety Invariant)
 Every predicted physical state is projected onto deterministic, observed-CV-consistent physical bounds:

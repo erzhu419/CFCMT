@@ -17,8 +17,9 @@ Executes two strictly pre-virgin diagnostic audits across all 6 target scenarios
 
 STRICT HYGIENE INVARIANTS:
 1. Any virgin test seed (`920xxx`, `930xxx`) or non-`DEV_SEEDS` seed triggers an immediate `ValueError`.
-2. `--result-dir` receives ONLY compact `< 100 KB` `stage0_dev_diagnostic_summary.json` and
-   `stage0_dev_diagnostic_report.md` (zero `.npz`/`.pkl` artifacts).
+2. Stage-0 writes compact `stage0_dev_diagnostic_summary.json` and
+   `stage0_dev_diagnostic_report.md` under `--result-dir` with a joint 100 KiB cap.
+   The entire result directory must be free of `.npz`/`.pkl` artifacts.
 """
 
 from __future__ import annotations
@@ -240,7 +241,7 @@ def _query_ground_truth_lane_arrays(
     lane_ids: Sequence[str],
     in_to_out_lanes: Mapping[str, Sequence[str]],
 ) -> tuple[dict[str, np.ndarray], dict[str, float], dict[str, float], dict[str, float]]:
-    """Query ground-truth lane state strictly for offline evaluation / Oracle ceilings."""
+    """Return offline labels, inlet demand, and outlet occupancy and demand for oracle control."""
     n_lanes = len(lane_ids)
     y_halted = np.zeros(n_lanes, dtype=np.float64)
     y_moving = np.zeros(n_lanes, dtype=np.float64)
@@ -248,20 +249,18 @@ def _query_ground_truth_lane_arrays(
     y_down_occ = np.zeros(n_lanes, dtype=np.float64)
 
     lane_q_eff_dict: dict[str, float] = {}
-    lane_down_occ_dict: dict[str, float] = {}
-    lane_down_q_dict: dict[str, float] = {}
 
     out_q_cache: dict[str, float] = {}
     out_occ_cache: dict[str, float] = {}
 
-    def _out_lane_truth(lid: str) -> tuple[float, float]:
-        if lid not in out_q_cache:
+    def _out_lane_occ(lid: str) -> float:
+        if lid not in out_occ_cache:
             h = float(sumo_api.lane.getLastStepHaltingNumber(lid))
             v = float(sumo_api.lane.getLastStepVehicleNumber(lid))
             occ = float(sumo_api.lane.getLastStepOccupancy(lid))
             out_q_cache[lid] = h + 0.35 * v + 0.025 * occ
             out_occ_cache[lid] = occ
-        return out_q_cache[lid], out_occ_cache[lid]
+        return out_occ_cache[lid]
 
     for idx, lane in enumerate(lane_ids):
         h = float(sumo_api.lane.getLastStepHaltingNumber(lane))
@@ -269,31 +268,16 @@ def _query_ground_truth_lane_arrays(
         occ = float(sumo_api.lane.getLastStepOccupancy(lane))
         mov = max(0.0, v - h)
         q_eff = h + 0.35 * v + 0.025 * occ
-        out_q_cache[lane] = q_eff
-        out_occ_cache[lane] = occ
 
         outs = in_to_out_lanes.get(lane, ())
-        if outs:
-            d_qs = []
-            d_occs = []
-            for o_lane in outs:
-                oq, oocc = _out_lane_truth(o_lane)
-                d_qs.append(oq)
-                d_occs.append(oocc)
-            d_occ = float(np.mean(d_occs))
-            d_q = float(np.mean(d_qs))
-        else:
-            d_occ = 0.0
-            d_q = 0.0
+        d_occs = [_out_lane_occ(out_lane) for out_lane in outs]
 
         y_halted[idx] = h
         y_moving[idx] = mov
         y_q_eff[idx] = q_eff
-        y_down_occ[idx] = d_occ
+        y_down_occ[idx] = float(np.mean(d_occs)) if d_occs else 0.0
 
         lane_q_eff_dict[lane] = q_eff
-        lane_down_occ_dict[lane] = d_occ
-        lane_down_q_dict[lane] = d_q
 
     return (
         {
@@ -303,8 +287,8 @@ def _query_ground_truth_lane_arrays(
             "down_occ": y_down_occ,
         },
         lane_q_eff_dict,
-        lane_down_occ_dict,
-        lane_down_q_dict,
+        out_occ_cache,
+        out_q_cache,
     )
 
 
@@ -492,6 +476,7 @@ def run_stage0_cell_worker(task: dict[str, Any]) -> dict[str, Any]:
                             lane_down_occ=lane_down_occ,
                             lane_down_q=lane_down_q,
                             config=cfg,
+                            downstream_by_out_lane=prefix == "oracle",
                         )
                         executors[tls_id].request(act)
 
@@ -552,6 +537,7 @@ def run_stage0_cell_worker(task: dict[str, Any]) -> dict[str, Any]:
         "scenario": scenario,
         "seed": seed,
         "policy": policy,
+        "p_cv": p_cv,
         "mean_waiting_sec": round(float(trip["mean_tripinfo_waiting_time"]), 4),
         "system_vehicle_hours": round(
             float(sum(a + p for a, p in zip(active_counts, pending_counts))) / 3600.0,
@@ -799,6 +785,14 @@ def render_stage0_markdown_report(summary: Mapping[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _p_tag(p_cv: float) -> str:
+    """Use percent tags for whole percents and retain exact fractional values."""
+    pct = round(p_cv * 100)
+    if p_cv == pct / 100:
+        return f"p{pct}"
+    return f"p{p_cv!r}"
+
+
 def run_stage0_dev_diagnostic(
     *,
     data_dir: Path,
@@ -810,10 +804,14 @@ def run_stage0_dev_diagnostic(
     workers: int = 12,
     enable_resume: bool = True,
 ) -> dict[str, Any]:
-    """Run full Stage-0 Dev Diagnostic (Part A + Part B) and write compact `< 100 KB` outputs."""
+    """Run Stage-0 Parts A and B and write compact diagnostic outputs."""
     checked_seeds = validate_stage0_seeds(seeds)
+    p_cv = float(p_cv)
+    if not 0.0 < p_cv <= 1.0:
+        raise ValueError(f"p_cv must be in (0, 1], got {p_cv}")
     d_dir, r_dir = validate_data_and_result_dirs(data_dir, result_dir)
-    ckpt_dir = d_dir / "stage0_checkpoints"
+    ptag = _p_tag(p_cv)
+    ckpt_dir = d_dir / "stage0_checkpoints" / ptag
     ckpt_dir.mkdir(parents=True, exist_ok=True)
 
     target_scens = resolve_target_scenarios(
@@ -852,14 +850,22 @@ def run_stage0_dev_diagnostic(
 
     completed_rows: list[dict[str, Any]] = []
     pending_tasks: list[tuple[Path, dict[str, Any]]] = []
+    checkpoint_fields = ("part", "scenario", "seed", "p_cv", "policy")
     for t in tasks:
         ckpt_file = (
-            ckpt_dir / f"{t['part']}_{t['scenario']}_s{t['seed']}_{t['policy']}.json"
+            ckpt_dir / f"{t['part']}_{t['scenario']}_s{t['seed']}_{t['policy']}_{ptag}.json"
         )
         if enable_resume and ckpt_file.is_file():
-            completed_rows.append(json.loads(ckpt_file.read_text(encoding="utf-8")))
-        else:
-            pending_tasks.append((ckpt_file, t))
+            try:
+                row = json.loads(ckpt_file.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                row = None
+            if isinstance(row, dict) and all(
+                row.get(key) == t[key] for key in checkpoint_fields
+            ):
+                completed_rows.append(row)
+                continue
+        pending_tasks.append((ckpt_file, t))
 
     total_cells = len(tasks)
     done_cells = len(completed_rows)
@@ -903,7 +909,11 @@ def run_stage0_dev_diagnostic(
     json_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     md_path.write_text(render_stage0_markdown_report(summary), encoding="utf-8")
 
-    hygiene = audit_result_dir_hygiene(r_dir, max_total_bytes=MAX_STAGE0_RESULT_BYTES)
+    hygiene = audit_result_dir_hygiene(
+        r_dir,
+        max_total_bytes=MAX_STAGE0_RESULT_BYTES,
+        size_limit_files=(json_path.name, md_path.name),
+    )
     print(
         f"SAVED_STAGE0_DIAGNOSTIC json={json_path} md={md_path} bytes={hygiene['total_bytes']}",
         flush=True,
