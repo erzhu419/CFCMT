@@ -50,7 +50,7 @@ Source receipt: `experiments/tsc_latent_queue_transfer_20261203/results/v3_confi
 | `target_only_lq_fs30m_sagp` | 401.42 | 628.75 | 0.7116 | 1036.08 | 20/20 (100%) | 139.56 | 28.61 | 0 |
 
 **Key Structural Takeaways**:
-1. **Primary Theoretical Arm Vindicated (`cfcmt_lq_b0_mp`)**: Zero-shot, zero-hyperparameter `cfcmt_lq_b0_mp` (`159.48 s`, `490.62 veh-h`, `0.8679` comp) is the **#1 zero-shot non-Oracle policy** (narrowly trailed only by its own 60-min adapted sibling `cfcmt_lq_fs60m_mp` at `159.33 s`), beating every analytical physics, RL, dense, target-only, and placebo baseline on 3-city pooled waiting time, vehicle-hours, completion ratio, LA wait, and Jinan wait. On Salt Lake City (`24.23 s`), `cfcmt_lq_b0_mp` beats every analytical, RL, target-only, and placebo baseline, while statistically tying `deconf_dense_h2o_lq_b0_mp` (`23.88 s`, diff `+0.35 s [-0.39, +1.11]`, `Holm-p = 0.686`), and `cfcmt_lq_fs60m_mp` improves Salt Lake to `23.78 s`.
+1. **Primary Theoretical Arm Vindicated (`cfcmt_lq_b0_mp`)**: Zero-shot, zero-hyperparameter `cfcmt_lq_b0_mp` (`159.48 s`, `490.62 veh-h`, `0.8679` comp) is the **#1 zero-shot non-Oracle policy** (with its own 60-min adapted sibling `cfcmt_lq_fs60m_mp` leading pooled wait marginally at `159.33 s`), achieving lower 3-city pooled waiting time, vehicle-hours, LA wait, and Jinan wait than every analytical physics, RL, dense, target-only, and placebo baseline. On Salt Lake City (`24.23 s`), `cfcmt_lq_b0_mp` beats every analytical, RL, target-only, and placebo baseline, with no statistically significant difference versus `deconf_dense_h2o_lq_b0_mp` (`23.88 s`, diff `+0.35 s [-0.39, +1.11]`, `Holm-p = 0.686`; failure to reject does not establish equivalence), while `cfcmt_lq_fs60m_mp` reaches `23.78 s`.
 2. **Near-Factorial 3-Step Ablation Ladder Under Pure Max-Pressure (`MP`)**:
    - `dense_h2o_lq_b0_mp` (raw static geometry + unfactored 3 heads): **`260.76 s`**, **`19/20` (95%) LA collapses**
    - $\to$ `deconf_dense_h2o_lq_b0_mp` (static geometry excluded, still unfactored): **`197.91 s`** (`-62.85 s`), `4/20` (20%) LA collapses — still trails `cons_gp` (`185.29 s`) and `cons_mp` (`193.59 s`)
@@ -75,7 +75,7 @@ Every single pre-registered family and sub-cohort is reported below without omis
 | `b0_mp_vs_target_only_mp` | `la:20,jinan:20,saltlake:20` | **-235.68 [-316.00, -154.08]** | **8e-05** | **-135.54 [-167.65, -100.86]** | **8e-05** |
 | `b0_mp_vs_source_placebo_mp` | `la:20,jinan:20,saltlake:20` | -41.20 [-101.28, +13.62] | 0.9605 | -25.88 [-53.84, +0.24] | 0.4054 |
 
-*Summary*: In Family 1, exact arithmetic-mean block sign-flip cleared Holm `p < 0.05` on **2/8 comparisons** on both endpoints (`dense_h2o_lq_b0_mp` and `target_only_lq_fs30m_mp`), while the other 6 comparisons showed large favorable point estimates (`-13.68` to `-41.20 s`) with wide heavy-tailed CIs crossing zero (`Holm-p = 0.4054–1.0`).
+*Summary*: In Family 1, the `100,000`-draw Monte Carlo paired block sign-flip test cleared Holm `p < 0.05` on **2/8 comparisons** on both endpoints (`dense_h2o_lq_b0_mp` and `target_only_lq_fs30m_mp`), while the other 6 comparisons showed large favorable point estimates (`-13.68` to `-41.20 s`) with wide heavy-tailed CIs crossing zero (`Holm-p = 0.4054–1.0`).
 
 #### Family 2 — 10-Seed Frozen RL Benchmark (`mplight_cv_ep16`, exact 60/60 legacy benchmark cells, 2 comparisons)
 
@@ -101,16 +101,31 @@ Every single pre-registered family and sub-cohort is reported below without omis
 
 #### Sub-Cohort Decomposition: Sub-Cohort A (`...101–...110`) vs Strictly Globally-Untouched Sub-Cohort B (`...111–...120`)
 
-- **Sub-Cohort A (`10` legacy benchmark seeds, contains `cfcmt_lq_b0_mp`'s sole LA collapse `s920101`)**: `0/8` waiting-time pairs significant under mean sign-flip Holm (`1/8` veh-h significant: `target_only` `Holm-p = 0.0314`).
-- **Sub-Cohort B (`10` strictly globally-untouched replication seeds, `0/10` LA collapses for `cfcmt_lq_b0_mp`)**: **`6/8` waiting-time pairs clear Holm `p < 0.05`**:
-  - `cons_gp`: **`-10.83 s [-16.22, -5.77]`**, **`Holm-p = 0.00327`**
-  - `maxred_cons_gp`: **`-9.10 s [-13.07, -5.51]`**, **`Holm-p = 0.00157`**
-  - `cons_mp`: **`-6.77 s [-11.03, -3.01]`**, **`Holm-p = 0.00969`**
-  - `cons_sagp`: `-27.57 s [-73.40, -2.18]`, `Holm-p = 0.05196`
-  - `dense_mp`: **`-115.01 s [-147.01, -87.15]`**, **`Holm-p = 0.00146`** (veh-h `p = 0.000855`)
-  - `deconf_dense_mp`: **`-35.48 s [-84.53, -7.15]`**, **`Holm-p = 0.0203`** (veh-h `p = 0.0501`)
-  - `target_only_mp`: **`-278.27 s [-375.74, -186.23]`**, **`Holm-p = 0.000336`** (veh-h `p = 9.16e-5`)
-  - `source_placebo_mp`: `-50.88 s [-133.64, -0.09]`, `Holm-p = 0.1171`
+**Sub-Cohort A — 10-Seed Legacy Benchmark (`...101–...110`, contains `cfcmt_lq_b0_mp`'s sole LA collapse `s920101`; `0/8` wait and `1/8` veh-h Holm significant)**:
+
+| Pair | Seeds | Wait Diff (s) [95% CI] | Wait Holm-p | Veh-H Diff [95% CI] | Veh-H Holm-p |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| `b0_mp_vs_cons_gp` | `la:10,jinan:10,saltlake:10` | -40.80 [-141.79, +52.46] | 1 | -22.63 [-64.80, +18.78] | 1 |
+| `b0_mp_vs_maxred_cons_gp` | `la:10,jinan:10,saltlake:10` | -32.67 [-126.76, +58.26] | 1 | -18.76 [-60.40, +23.46] | 1 |
+| `b0_mp_vs_cons_mp` | `la:10,jinan:10,saltlake:10` | -61.46 [-176.80, +52.63] | 1 | -25.97 [-75.17, +22.76] | 1 |
+| `b0_mp_vs_cons_sagp` | `la:10,jinan:10,saltlake:10` | +0.20 [-83.15, +86.96] | 1 | +1.81 [-35.47, +42.89] | 1 |
+| `b0_mp_vs_dense_mp` | `la:10,jinan:10,saltlake:10` | -87.57 [-136.51, -15.67] | 0.2804 | -54.30 [-83.87, -16.66] | 0.1807 |
+| `b0_mp_vs_deconf_dense_mp` | `la:10,jinan:10,saltlake:10` | -41.40 [-136.15, +56.32] | 1 | -24.88 [-70.01, +22.18] | 1 |
+| `b0_mp_vs_target_only_mp` | `la:10,jinan:10,saltlake:10` | -193.10 [-321.61, -72.13] | 0.1252 | **-113.51 [-160.85, -61.28]** | **0.03139** |
+| `b0_mp_vs_source_placebo_mp` | `la:10,jinan:10,saltlake:10` | -31.52 [-121.31, +53.67] | 1 | -19.06 [-57.24, +18.21] | 1 |
+
+**Sub-Cohort B — 10-Seed Strictly Globally-Untouched Replication (`...111–...120`, `0/10` LA collapses for `cfcmt_lq_b0_mp`; `6/8` wait and `2/8` veh-h Holm significant)**:
+
+| Pair | Seeds | Wait Diff (s) [95% CI] | Wait Holm-p | Veh-H Diff [95% CI] | Veh-H Holm-p |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| `b0_mp_vs_cons_gp` | `la:10,jinan:10,saltlake:10` | **-10.83 [-16.22, -5.77]** | **0.003271** | -13.58 [-24.11, -3.79] | 0.1265 |
+| `b0_mp_vs_maxred_cons_gp` | `la:10,jinan:10,saltlake:10` | **-9.10 [-13.07, -5.51]** | **0.001568** | -10.14 [-19.54, -1.63] | 0.1996 |
+| `b0_mp_vs_cons_mp` | `la:10,jinan:10,saltlake:10` | **-6.77 [-11.03, -3.01]** | **0.009689** | -8.80 [-16.87, -1.56] | 0.1996 |
+| `b0_mp_vs_cons_sagp` | `la:10,jinan:10,saltlake:10` | -27.57 [-73.40, -2.18] | 0.05196 | -18.86 [-46.47, -1.10] | 0.1996 |
+| `b0_mp_vs_dense_mp` | `la:10,jinan:10,saltlake:10` | **-115.01 [-147.01, -87.15]** | **0.001455** | **-71.77 [-91.30, -53.17]** | **0.0008545** |
+| `b0_mp_vs_deconf_dense_mp` | `la:10,jinan:10,saltlake:10` | **-35.48 [-84.53, -7.15]** | **0.0203** | -27.23 [-52.58, -9.32] | 0.05008 |
+| `b0_mp_vs_target_only_mp` | `la:10,jinan:10,saltlake:10` | **-278.27 [-375.74, -186.23]** | **0.0003357** | **-157.58 [-197.05, -118.93]** | **9.155e-05** |
+| `b0_mp_vs_source_placebo_mp` | `la:10,jinan:10,saltlake:10` | -50.88 [-133.64, -0.09] | 0.1171 | -32.71 [-76.64, -1.12] | 0.1996 |
 
 ---
 
@@ -119,7 +134,7 @@ Every single pre-registered family and sub-cohort is reported below without omis
 - **LA Heavy-Tailed Bistability**: Across all non-Oracle policies on `la_1x4` at `p_cv = 10%`, collapsing seeds (`completion_ratio < 0.50`) jump to **`486.59–2,219.07 s`** (vs `~230–350 s` free-flowing). On seed `920101`, `cfcmt_lq_b0_mp` collapsed (`1217.2 s`, `+890.8 s` vs `cons_gp` in LA, yielding a `+290.63 s` full paired 3-city difference vs `cons_gp`); comparator collapses (`2/20`–`20/20`) likewise inject large negative spikes, making the unweighted arithmetic-mean permutation test severely underpowered on `n=20` despite large favorable means and the lowest non-Oracle collapse rate (`1/20 = 5%`, tied with `oracle_sagp`).
 - **Exploratory Per-City 20-Seed Exact Sign-Flip + Holm (Wait Time, `cfcmt_lq_b0_mp` vs 8 baselines)**:
   - **Jinan (`8/8` significant)**: `Holm-p = 1.53e-5` on ALL 8 pairs (20/20 wins on every baseline, including `deconf_dense` `-3.99 s [-5.03, -3.01]`, plus `10/10` vs `mplight_cv_ep16` `-10.23 s`, `Wilcoxon p = 0.00195`).
-  - **Salt Lake City (`6/8` significant)**: Significant vs `cons_gp` (`-2.56 s`, `p = 0.0162`), `maxred` (`-2.56 s`, `p = 0.0162`), `cons_mp` (`-3.69 s`, `p = 0.000588`), `cons_sagp` (`-1.89 s`, `p = 0.0268`), `target_only` (`-1.97 s`, `p = 0.0122`), `source_placebo` (`-5.48 s`, `p = 1.53e-5`); non-significant vs `dense` (`-0.58 s`, `p = 0.686`) and `deconf_dense` (`+0.35 s`, `p = 0.686`); plus `9/10` vs `mplight_cv_ep16` (`-7.11 s`, `Wilcoxon p = 0.00391`).
+  - **Salt Lake City (`6/8` significant)**: Significant vs `cons_gp` (`-2.56 s`, `p = 0.0161`), `maxred` (`-2.56 s`, `p = 0.0161`), `cons_mp` (`-3.69 s`, `p = 0.000587`), `cons_sagp` (`-1.89 s`, `p = 0.0268`), `target_only` (`-1.97 s`, `p = 0.0122`), `source_placebo` (`-5.48 s`, `p = 1.53e-5`); non-significant vs `dense` (`-0.58 s`, `p = 0.686`) and `deconf_dense` (`+0.35 s`, `p = 0.686`); plus `9/10` vs `mplight_cv_ep16` (`-7.11 s`, `Wilcoxon p = 0.00391`).
   - **LA (`2/8` significant under mean sign-flip)**: Significant vs `dense` (`-299.03 s`, `p = 0.00123`) and `target_only` (`-689.40 s`, `p = 0.000320`); non-significant on the other 6 pairs due to bistable variance.
 - **Exploratory 20-Seed 3-City Paired-Index Wilcoxon Signed-Rank (All 8 Pairs, Raw & Holm-Adjusted, Zero Exclusions)**:
 
@@ -142,13 +157,13 @@ Source receipt: `experiments/tsc_latent_queue_transfer_20261203/results/v3_confi
 
 | Policy | Mean Wait (s) | Between-Draw SD (s) | Worst-Draw Wait (s) | Worst 3-City Comp | Delta vs Law-Matched `B=0` (s) | LA Collapsing Cells (`comp < 0.50`) by Draw (`d0 / d1 / d2`, total `/30`) |
 | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
-| `cfcmt_lq_fs30m_mp` | **190.99** | **18.86** | **212.77** | **0.8371** | `+11.73` | `1/10 [920101]` / `1/10 [920101]` / `2/10 [920105, 920109]` (**4/30 = 13.3%**) |
+| `cfcmt_lq_fs30m_mp` | **190.99** | **18.86** | **212.77** | **0.8370** | `+11.73` | `1/10 [920101]` / `1/10 [920101]` / `2/10 [920105, 920109]` (**4/30 = 13.3%**) |
 | `cfcmt_lq_fs60m_sagp` | **207.35** | **9.84** | **217.39** | **0.8284** | `+9.65` | `2/10 [920105, 920109]` / `2/10 [920104, 920109]` / `3/10 [920101, 920104, 920109]` (**7/30 = 23.3%**) |
 | `target_only_lq_fs30m_mp` | 249.40 | 60.29 | 317.42 | 0.7318 | `+70.14` | `10/10` / `3/10` / `3/10` (**16/30 = 53.3%**) |
 | `target_only_lq_fs30m_sagp` | 285.21 | 41.30 | 332.40 | 0.7266 | `+87.51` | `10/10` / `5/10` / `5/10` (**20/30 = 66.7%**) |
 
 **Honest Findings**:
-- **Strict cell-level `0/3` collapse gate is NOT met on LA's bistable arterial**: every draw had `1`–`2` collapsing LA cells (`comp < 0.50`) for `cfcmt_lq_fs30m_mp` (`d0` and `d1` matched `B=0`'s LA rows at `920101`; `d2` recovered `920101` while collapsing on `920105` and `920109`), though zero Jinan or Salt Lake cells collapsed and 3-city average completion remained `>= 0.8371` across all 3 draws (vs `16/30` and `20/30` collapsing LA cells for `Target-Only`, including `10/10` complete LA collapse on `d0`).
+- **Strict cell-level `0/3` collapse gate is NOT met on LA's bistable arterial**: every draw had `1`–`2` collapsing LA cells (`comp < 0.50`) for `cfcmt_lq_fs30m_mp` (`d0` and `d1` matched `B=0`'s LA rows at `920101`; `d2` recovered `920101` while collapsing on `920105` and `920109`), though zero Jinan or Salt Lake cells collapsed and 3-city average completion remained `>= 0.8370` (`0.837026`) across all 3 draws (vs `16/30` and `20/30` collapsing LA cells for `Target-Only`, including `10/10` complete LA collapse on `d0`).
 - **Matched 30-min MP dispersion comparison**: `cfcmt_lq_fs30m_mp` cuts between-draw SD by **`3.20×`** (`18.86 s` vs `60.29 s`, a **`10.22×` variance reduction**) vs `target_only_lq_fs30m_mp`. (`cfcmt_lq_fs60m_sagp` has `9.84 s` SD vs `target_only_lq_fs30m_sagp` `41.30 s`, comparing 60m vs 30m budgets.)
 - **Zero-shot `B=0` beats few-shot overall**: Law-matched zero-shot `B=0` had lower 10-seed mean waiting time than 3-draw few-shot EB by **`11.73 s` for MP** (`179.26` vs `190.99 s`) and **`9.65 s` for SAGP** (`197.70` vs `207.35 s`), establishing **true zero-shot `cfcmt_lq_b0_mp` (`B=0`, zero target ground-truth labels)** as the recommended deployment configuration!
 
