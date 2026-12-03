@@ -371,12 +371,403 @@ def paired_three_city_audit(
     }
 
 
+def paired_family_audit(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    pair_specs: Sequence[tuple[str, str, str]],
+    cities: Sequence[str] = CITY_ORDER,
+    metrics: Sequence[str] = DEFAULT_METRICS,
+    n_bootstrap: int = 10_000,
+    rng_seed: int = 20261119,
+    non_inferiority_margin: float | None = None,
+) -> dict[str, Any]:
+    """Run one joint Holm-Bonferroni family over explicit `(label, candidate, comparator)` pairs."""
+    target_cities = [c for c in cities if c in CITY_ORDER]
+    if not target_cities:
+        return {"cities": [], "metrics": list(metrics), "comparisons": {}}
+
+    by_key: dict[tuple[str, str, int], list[tuple[str, list[float]]]] = defaultdict(list)
+    for r in rows:
+        fam = str(r["family"])
+        if fam not in target_cities:
+            continue
+        key = (fam, str(r["policy"]), int(r["seed"]))
+        by_key[key].append((str(r.get("scenario", "")), [float(r[m]) for m in metrics]))
+    city_seed_scenarios = {k: {scenario for scenario, _ in v} for k, v in by_key.items()}
+
+    comparisons: dict[str, dict[str, Any]] = {}
+    valid_labels: list[str] = []
+
+    for label, cand, comp in pair_specs:
+        if cand == comp:
+            continue
+        common_seeds: dict[str, list[int]] = {c: [] for c in target_cities}
+        paired_means: dict[tuple[str, str, int], np.ndarray] = {}
+        for city in target_cities:
+            cand_city_seeds = sorted(s for (f, p, s) in by_key if f == city and p == cand)
+            for seed in cand_city_seeds:
+                cand_key = (city, cand, seed)
+                comp_key = (city, comp, seed)
+                scenarios = city_seed_scenarios[cand_key].intersection(
+                    city_seed_scenarios.get(comp_key, ())
+                )
+                if not scenarios:
+                    continue
+                common_seeds[city].append(seed)
+                for key in (cand_key, comp_key):
+                    paired_means[key] = np.mean(
+                        [values for scenario, values in by_key[key] if scenario in scenarios],
+                        axis=0,
+                    )
+        if any(len(common_seeds[c]) == 0 for c in target_cities):
+            continue
+
+        n_c = float(len(target_cities))
+        if set(target_cities) == set(CITY_ORDER):
+            la_set = set(common_seeds["la"])
+            jn_set = set(common_seeds["jinan"])
+            shared_lj = sorted(la_set & jn_set)
+            only_la = sorted(la_set - jn_set)
+            only_jn = sorted(jn_set - la_set)
+            if shared_lj and not only_la and not only_jn:
+                blocks = [
+                    np.array(
+                        [
+                            (
+                                paired_means[("la", cand, s)]
+                                - paired_means[("la", comp, s)]
+                                + paired_means[("jinan", cand, s)]
+                                - paired_means[("jinan", comp, s)]
+                            )
+                            / 3.0
+                            for s in shared_lj
+                        ],
+                        dtype=np.float64,
+                    ),
+                    np.array(
+                        [
+                            (paired_means[("saltlake", cand, s)] - paired_means[("saltlake", comp, s)])
+                            / 3.0
+                            for s in common_seeds["saltlake"]
+                        ],
+                        dtype=np.float64,
+                    ),
+                ]
+            else:
+                blocks = [
+                    np.array(
+                        [
+                            (paired_means[(c, cand, s)] - paired_means[(c, comp, s)]) / n_c
+                            for s in common_seeds[c]
+                        ],
+                        dtype=np.float64,
+                    )
+                    for c in target_cities
+                ]
+        else:
+            blocks = [
+                np.array(
+                    [
+                        (paired_means[(c, cand, s)] - paired_means[(c, comp, s)]) / n_c
+                        for s in common_seeds[c]
+                    ],
+                    dtype=np.float64,
+                )
+                for c in target_cities
+            ]
+
+        means, intervals, raw_p = paired_block_sign_flip_and_bootstrap(
+            blocks, n_bootstrap=n_bootstrap, rng_seed=rng_seed
+        )
+        valid_labels.append(label)
+        entry: dict[str, Any] = {
+            "candidate": cand,
+            "comparator": comp,
+            "n_paired_seeds": {c: len(common_seeds[c]) for c in target_cities},
+        }
+        for i, m in enumerate(metrics):
+            m_rec: dict[str, Any] = {
+                "mean_diff": round(float(means[i]), 4),
+                "ci95": [round(float(intervals[i, 0]), 4), round(float(intervals[i, 1]), 4)],
+                "raw_p": float(raw_p[i]),
+            }
+            if non_inferiority_margin is not None and m == "mean_waiting_sec":
+                m_rec["non_inferiority_margin"] = float(non_inferiority_margin)
+                m_rec["non_inferior_ci95"] = bool(float(intervals[i, 1]) <= float(non_inferiority_margin))
+            entry[m] = m_rec
+        comparisons[label] = entry
+
+    for m in metrics:
+        raw_ps = np.array([comparisons[lbl][m]["raw_p"] for lbl in valid_labels], dtype=np.float64)
+        adj_ps = holm_bonferroni(raw_ps)
+        for lbl, hp in zip(valid_labels, adj_ps):
+            comparisons[lbl][m]["holm_p"] = float(hp)
+
+    return {
+        "cities": target_cities,
+        "metrics": list(metrics),
+        "n_bootstrap": int(n_bootstrap),
+        "comparisons": comparisons,
+    }
+
+
+PRIMARY_FAMILY1_PAIRS: tuple[tuple[str, str, str], ...] = (
+    ("b0_mp_vs_cons_gp", "cfcmt_lq_b0_mp", "cons_gp"),
+    ("b0_mp_vs_maxred_cons_gp", "cfcmt_lq_b0_mp", "maxred_cons_gp"),
+    ("b0_mp_vs_cons_mp", "cfcmt_lq_b0_mp", "cons_mp"),
+    ("b0_mp_vs_cons_sagp", "cfcmt_lq_b0_mp", "cons_sagp"),
+    ("b0_mp_vs_dense_mp", "cfcmt_lq_b0_mp", "dense_h2o_lq_b0_mp"),
+    ("b0_mp_vs_deconf_dense_mp", "cfcmt_lq_b0_mp", "deconf_dense_h2o_lq_b0_mp"),
+    ("b0_mp_vs_target_only_mp", "cfcmt_lq_b0_mp", "target_only_lq_fs30m_mp"),
+    ("b0_mp_vs_source_placebo_mp", "cfcmt_lq_b0_mp", "source_placebo_lq_b0_mp"),
+)
+
+FAMILY2_FROZEN_RL_PAIRS: tuple[tuple[str, str, str], ...] = (
+    ("b0_mp_vs_mplight_cv_ep16", "cfcmt_lq_b0_mp", "mplight_cv_ep16"),
+    ("fs60m_sagp_vs_mplight_cv_ep16", "cfcmt_lq_fs60m_sagp", "mplight_cv_ep16"),
+)
+
+FAMILY3_LA_PAIRS: tuple[tuple[str, str, str], ...] = (
+    ("la_b0_mp_vs_cons_gp", "cfcmt_lq_b0_mp", "cons_gp"),
+    ("la_b0_mp_vs_cons_mp", "cfcmt_lq_b0_mp", "cons_mp"),
+    ("la_b0_mp_vs_deconf_dense_mp", "cfcmt_lq_b0_mp", "deconf_dense_h2o_lq_b0_mp"),
+    ("la_b0_mp_vs_source_placebo_mp", "cfcmt_lq_b0_mp", "source_placebo_lq_b0_mp"),
+    ("la_b0_mp_vs_cons_sagp", "cfcmt_lq_b0_mp", "cons_sagp"),
+    ("la_fs60m_sagp_vs_cons_sagp", "cfcmt_lq_fs60m_sagp", "cons_sagp"),
+)
+
+LEGACY_BENCHMARK_SEEDS: frozenset[int] = frozenset(
+    list(range(920101, 920111)) + list(range(930101, 930111))
+)
+UNTOUCHED_REPLICATION_SEEDS: frozenset[int] = frozenset(
+    list(range(920111, 920121)) + list(range(930111, 930121))
+)
+
+
+def build_pre_registered_confirmation_audits(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    n_bootstrap: int = 10_000,
+    rng_seed: int = 20261119,
+) -> dict[str, Any]:
+    """Compute exact pre-registered Holm families and legacy/replication sub-cohort audits."""
+    out: dict[str, Any] = {}
+    fam1 = paired_family_audit(
+        rows,
+        pair_specs=PRIMARY_FAMILY1_PAIRS,
+        cities=CITY_ORDER,
+        n_bootstrap=n_bootstrap,
+        rng_seed=rng_seed,
+    )
+    if fam1["comparisons"]:
+        out["family1_primary_3city"] = fam1
+
+    sub_a_rows = [r for r in rows if int(r["seed"]) in LEGACY_BENCHMARK_SEEDS]
+    sub_b_rows = [r for r in rows if int(r["seed"]) in UNTOUCHED_REPLICATION_SEEDS]
+
+    fam2_source = sub_a_rows if sub_a_rows else rows
+    fam2 = paired_family_audit(
+        fam2_source,
+        pair_specs=FAMILY2_FROZEN_RL_PAIRS,
+        cities=CITY_ORDER,
+        n_bootstrap=n_bootstrap,
+        rng_seed=rng_seed,
+    )
+    if fam2["comparisons"]:
+        out["family2_frozen_rl_ep16_10seed"] = fam2
+
+    fam3 = paired_family_audit(
+        rows,
+        pair_specs=FAMILY3_LA_PAIRS,
+        cities=("la",),
+        n_bootstrap=n_bootstrap,
+        rng_seed=rng_seed,
+        non_inferiority_margin=5.0,
+    )
+    if fam3["comparisons"]:
+        out["family3_la_precision"] = fam3
+
+    if sub_a_rows and sub_b_rows:
+        out["subcohort_a_legacy_10seed"] = {
+            "city_tables": build_city_summary_tables(sub_a_rows),
+            "family1_primary_3city": paired_family_audit(
+                sub_a_rows,
+                pair_specs=PRIMARY_FAMILY1_PAIRS,
+                cities=CITY_ORDER,
+                n_bootstrap=n_bootstrap,
+                rng_seed=rng_seed,
+            ),
+        }
+        out["subcohort_b_untouched_replication_10seed"] = {
+            "city_tables": build_city_summary_tables(sub_b_rows),
+            "family1_primary_3city": paired_family_audit(
+                sub_b_rows,
+                pair_specs=PRIMARY_FAMILY1_PAIRS,
+                cities=CITY_ORDER,
+                n_bootstrap=n_bootstrap,
+                rng_seed=rng_seed,
+            ),
+        }
+    return out
+
+
+def summarize_experiment_c_draws(
+    draw_summaries: Mapping[int, Mapping[str, Any]],
+    *,
+    b0_reference_summary: Mapping[str, Any] | None = None,
+    policies: Sequence[str] = (
+        "cfcmt_lq_fs30m_mp",
+        "cfcmt_lq_fs60m_sagp",
+        "target_only_lq_fs30m_mp",
+        "target_only_lq_fs30m_sagp",
+    ),
+    collapse_completion_threshold: float = 0.50,
+) -> dict[str, Any]:
+    """Summarize nested Y_{s,d} across independent adaptation draws without pooling as independent seeds."""
+    b0_eq3 = (
+        b0_reference_summary.get("city_tables", {}).get("equal_weight_3city", {})
+        if b0_reference_summary
+        else {}
+    )
+    b0_map = {
+        "cfcmt_lq_fs30m_mp": "cfcmt_lq_b0_mp",
+        "cfcmt_lq_fs60m_sagp": "cfcmt_lq_b0_sagp",
+        "target_only_lq_fs30m_mp": "cfcmt_lq_b0_mp",
+        "target_only_lq_fs30m_sagp": "cfcmt_lq_b0_sagp",
+    }
+    by_policy: dict[str, Any] = {}
+    draw_ids = sorted(int(d) for d in draw_summaries)
+    for pol in policies:
+        per_draw: dict[str, Any] = {}
+        waits: list[float] = []
+        vehs: list[float] = []
+        comps: list[float] = []
+        draw_collapses = 0
+        for d in draw_ids:
+            summ = draw_summaries[d]
+            eq3 = summ.get("city_tables", {}).get("equal_weight_3city", {})
+            by_city = summ.get("city_tables", {}).get("by_city", {})
+            if pol not in eq3:
+                continue
+            pol_rows = [r for r in summ.get("rows", []) if str(r["policy"]) == pol]
+            min_cell_comp = min((float(r.get("completion_ratio", 1.0)) for r in pol_rows), default=1.0)
+            collapsed = any(float(r.get("completion_ratio", 1.0)) < collapse_completion_threshold for r in pol_rows)
+            if collapsed:
+                draw_collapses += 1
+            rec = eq3[pol]
+            waits.append(float(rec["mean_waiting_sec"]))
+            vehs.append(float(rec["system_vehicle_hours"]))
+            comps.append(float(rec["completion_ratio"]))
+            per_draw[f"d{d}"] = {
+                "mean_waiting_sec": round(float(rec["mean_waiting_sec"]), 4),
+                "system_vehicle_hours": round(float(rec["system_vehicle_hours"]), 4),
+                "completion_ratio": round(float(rec["completion_ratio"]), 4),
+                "min_cell_completion": round(min_cell_comp, 4),
+                "collapsed": bool(collapsed),
+                "by_city_wait": {
+                    c: round(float(by_city[c][pol]["mean_waiting_sec"]), 4)
+                    for c in CITY_ORDER
+                    if c in by_city and pol in by_city[c]
+                },
+            }
+        if not waits:
+            continue
+        ref_pol = b0_map.get(pol)
+        b0_wait = float(b0_eq3[ref_pol]["mean_waiting_sec"]) if ref_pol and ref_pol in b0_eq3 else None
+        by_policy[pol] = {
+            "n_draws": len(waits),
+            "across_draw_mean_wait_s": round(float(np.mean(waits)), 4),
+            "between_draw_sd_wait_s": round(float(np.std(waits, ddof=1)) if len(waits) > 1 else 0.0, 4),
+            "worst_draw_wait_s": round(float(np.max(waits)), 4),
+            "across_draw_mean_veh_h": round(float(np.mean(vehs)), 4),
+            "between_draw_sd_veh_h": round(float(np.std(vehs, ddof=1)) if len(vehs) > 1 else 0.0, 4),
+            "worst_draw_completion": round(float(np.min(comps)), 4),
+            "collapse_draws": int(draw_collapses),
+            "b0_reference_policy": ref_pol,
+            "b0_reference_wait_s": round(b0_wait, 4) if b0_wait is not None else None,
+            "delta_vs_b0_wait_s": round(float(np.mean(waits)) - b0_wait, 4) if b0_wait is not None else None,
+            "per_draw": per_draw,
+        }
+    return {
+        "experiment": "experiment_c_independent_adaptation_draws",
+        "draws": draw_ids,
+        "collapse_completion_threshold": float(collapse_completion_threshold),
+        "by_policy": by_policy,
+    }
+
+
+def render_experiment_c_report_md(summary: Mapping[str, Any]) -> str:
+    lines = [
+        "# Experiment C: Three Independent Adaptation Draws (`d = 0, 1, 2`, Nested `Y_{s,d}`)",
+        "",
+        f"- **Draws**: `{summary['draws']}`",
+        f"- **Collapse Threshold**: `completion_ratio < {summary['collapse_completion_threshold']:.2f}`",
+        "",
+        "| Policy | Mean Wait (s) | Between-Draw SD (s) | Worst-Draw Wait (s) | Delta vs B=0 (s) | Collapse Draws | d0 Wait | d1 Wait | d2 Wait |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for pol, rec in summary.get("by_policy", {}).items():
+        pd = rec["per_draw"]
+        d_str = [f"{pd[k]['mean_waiting_sec']:.2f}" if k in pd else "—" for k in ("d0", "d1", "d2")]
+        delta = f"{rec['delta_vs_b0_wait_s']:+.2f}" if rec.get("delta_vs_b0_wait_s") is not None else "—"
+        lines.append(
+            f"| `{pol}` | {rec['across_draw_mean_wait_s']:.2f} | {rec['between_draw_sd_wait_s']:.2f} "
+            f"| {rec['worst_draw_wait_s']:.2f} | {delta} | {rec['collapse_draws']}/{rec['n_draws']} "
+            f"| {d_str[0]} | {d_str[1]} | {d_str[2]} |"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def summarize_experiment_d_penetration(
+    penetration_summaries: Mapping[float, Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Summarize nested CV penetration sweep `p_cv ∈ {0.05, 0.10, 0.20, 0.50, 1.00}`."""
+    by_p_cv: dict[str, Any] = {}
+    for p_val in sorted(float(p) for p in penetration_summaries):
+        summ = penetration_summaries[p_val]
+        by_p_cv[f"{p_val:.2f}"] = {
+            "p_cv": p_val,
+            "equal_weight_3city": summ.get("city_tables", {}).get("equal_weight_3city", {}),
+            "by_city": summ.get("city_tables", {}).get("by_city", {}),
+        }
+    return {
+        "experiment": "experiment_d_nested_cv_penetration_curve",
+        "p_cv_grid": [round(float(p), 4) for p in sorted(penetration_summaries)],
+        "by_p_cv": by_p_cv,
+    }
+
+
+def render_experiment_d_report_md(summary: Mapping[str, Any]) -> str:
+    lines = [
+        "# Experiment D: Nested CV Penetration Curve (`p_cv ∈ {0.05, 0.10, 0.20, 0.50, 1.00}`)",
+        "",
+        "| `p_cv` | `oracle_mp` | `cons_gp` | `cons_mp` | `cons_sagp` | `cfcmt_lq_b0_mp` | `cfcmt_lq_b0_sagp` | `cfcmt_lq_fs30m_mp` | `cfcmt_lq_fs60m_sagp` |",
+        "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    cols = (
+        "oracle_mp",
+        "cons_gp",
+        "cons_mp",
+        "cons_sagp",
+        "cfcmt_lq_b0_mp",
+        "cfcmt_lq_b0_sagp",
+        "cfcmt_lq_fs30m_mp",
+        "cfcmt_lq_fs60m_sagp",
+    )
+    for p_key, rec in summary.get("by_p_cv", {}).items():
+        eq3 = rec.get("equal_weight_3city", {})
+        vals = [f"{eq3[c]['mean_waiting_sec']:.2f}" if c in eq3 else "—" for c in cols]
+        lines.append(f"| `{p_key}` | " + " | ".join(vals) + " |")
+    return "\n".join(lines) + "\n"
+
+
 def render_version_report_md(
     *,
     title: str,
     metadata: Mapping[str, Any],
     city_tables: Mapping[str, Any],
     paired_audits: Mapping[str, Mapping[str, Any]] | None = None,
+    pre_registered_families: Mapping[str, Any] | None = None,
     offline_audit: Mapping[str, Any] | None = None,
 ) -> str:
     """Render concise Markdown `version_report.md` (`< 25 KB`) for `--result-dir`."""
@@ -408,6 +799,69 @@ def render_version_report_md(
                 f"| {rec['completion_ratio']:.4f} | {c_waits[0]} | {c_waits[1]} | {c_waits[2]} "
                 f"| {rec.get('collision_incidents', 0)} |"
             )
+
+    if pre_registered_families:
+        for fam_key, heading in (
+            ("family1_primary_3city", "Pre-Registered Family 1: Primary 3-City Confirmatory (`cfcmt_lq_b0_mp`)"),
+            ("family2_frozen_rl_ep16_10seed", "Pre-Registered Family 2: 10-Seed Frozen RL Benchmark (`mplight_cv_ep16`)"),
+            ("family3_la_precision", "Pre-Registered Family 3: City-Specific LA Superiority & Non-Inferiority (`margin = +5.0 s`)"),
+        ):
+            fam = pre_registered_families.get(fam_key)
+            comps = fam.get("comparisons", {}) if isinstance(fam, Mapping) else {}
+            if not comps:
+                continue
+            lines.extend(
+                [
+                    "",
+                    f"## {heading}",
+                    "",
+                    "| Pair | Candidate vs Baseline | Seeds | Wait Diff (s) [95% CI] | Wait Holm-p | Veh-H Diff [95% CI] | Veh-H Holm-p |",
+                    "| :--- | :--- | :--- | ---: | ---: | ---: | ---: |",
+                ]
+            )
+            for lbl, entry in comps.items():
+                w = entry.get("mean_waiting_sec")
+                v = entry.get("system_vehicle_hours")
+                seeds_s = ",".join(f"{c}:{n}" for c, n in entry.get("n_paired_seeds", {}).items())
+                w_str = f"{w['mean_diff']:+.2f} [{w['ci95'][0]:+.2f}, {w['ci95'][1]:+.2f}]" if w else "—"
+                if w and "non_inferior_ci95" in w:
+                    w_str += " (NI:PASS)" if w["non_inferior_ci95"] else " (NI:FAIL)"
+                wp_str = f"{w['holm_p']:.4g}" if w else "—"
+                v_str = f"{v['mean_diff']:+.2f} [{v['ci95'][0]:+.2f}, {v['ci95'][1]:+.2f}]" if v else "—"
+                vp_str = f"{v['holm_p']:.4g}" if v else "—"
+                lines.append(
+                    f"| `{lbl}` | `{entry['candidate']}` vs `{entry['comparator']}` | `{seeds_s}` "
+                    f"| {w_str} | {wp_str} | {v_str} | {vp_str} |"
+                )
+
+        for sub_key, heading in (
+            ("subcohort_a_legacy_10seed", "Sub-Cohort A: 10-Seed Legacy Benchmark (`...101–...110`)"),
+            ("subcohort_b_untouched_replication_10seed", "Sub-Cohort B: 10-Seed Strictly Globally-Untouched Replication (`...111–...120`)"),
+        ):
+            sub = pre_registered_families.get(sub_key)
+            if not isinstance(sub, Mapping):
+                continue
+            sub_fam = sub.get("family1_primary_3city", {}).get("comparisons", {})
+            if not sub_fam:
+                continue
+            lines.extend(
+                [
+                    "",
+                    f"## {heading}",
+                    "",
+                    "| Pair | Seeds | Wait Diff (s) [95% CI] | Wait Holm-p | Veh-H Diff [95% CI] | Veh-H Holm-p |",
+                    "| :--- | :--- | ---: | ---: | ---: | ---: |",
+                ]
+            )
+            for lbl, entry in sub_fam.items():
+                w = entry.get("mean_waiting_sec")
+                v = entry.get("system_vehicle_hours")
+                seeds_s = ",".join(f"{c}:{n}" for c, n in entry.get("n_paired_seeds", {}).items())
+                w_str = f"{w['mean_diff']:+.2f} [{w['ci95'][0]:+.2f}, {w['ci95'][1]:+.2f}]" if w else "—"
+                wp_str = f"{w['holm_p']:.4g}" if w else "—"
+                v_str = f"{v['mean_diff']:+.2f} [{v['ci95'][0]:+.2f}, {v['ci95'][1]:+.2f}]" if v else "—"
+                vp_str = f"{v['holm_p']:.4g}" if v else "—"
+                lines.append(f"| `{lbl}` | `{seeds_s}` | {w_str} | {wp_str} | {v_str} | {vp_str} |")
 
     if paired_audits:
         for label, audit in paired_audits.items():

@@ -1,8 +1,11 @@
 # Route-A CFCMT-LQ Evaluation Report (dev)
 
+- **confirmation_mode**: `none`
 - **eval_split**: `dev`
 - **p_cv**: `0.1`
 - **adapt_draw_index**: `-1`
+- **expanded_virgin_count**: `0`
+- **sumo_version**: `1.22.0`
 - **sagp_law**: `spillback_gp`
 - **cells**: `276`
 
@@ -13,26 +16,50 @@
 | `oracle_gp` | 105.63 | 424.15 | 0.9175 | 197.97 | 90.90 | 28.01 | 0 |
 | `oracle_mp` | 100.07 | 417.62 | 0.9232 | 190.21 | 92.30 | 17.69 | 0 |
 | `oracle_sagp` | 100.37 | 411.98 | 0.9274 | 192.62 | 92.03 | 16.47 | 2 |
-| `cons_mp` | 140.80 | 470.36 | 0.8835 | 254.91 | 140.90 | 26.58 | 2 |
 | `cons_gp` | 149.94 | 488.01 | 0.8714 | 282.14 | 142.78 | 24.89 | 0 |
 | `maxred_cons_gp` | 150.09 | 487.60 | 0.8712 | 285.45 | 139.95 | 24.89 | 0 |
+| `cons_mp` | 140.80 | 470.36 | 0.8835 | 254.91 | 140.90 | 26.58 | 2 |
 | `cons_sagp` | 138.20 | 470.72 | 0.8863 | 249.88 | 139.86 | 24.86 | 0 |
-| `cfcmt_lq_b0_mp` | 134.45 | 466.61 | 0.8862 | 256.01 | 125.21 | 22.14 | 0 |
 | `cfcmt_lq_b0_gp` | 138.21 | 473.19 | 0.8840 | 257.96 | 122.89 | 33.78 | 0 |
+| `cfcmt_lq_b0_mp` | 134.45 | 466.61 | 0.8862 | 256.01 | 125.21 | 22.14 | 0 |
 | `cfcmt_lq_b0_sagp` | 134.57 | 462.15 | 0.8865 | 257.64 | 123.03 | 23.03 | 0 |
-| `cfcmt_lq_fs30m_mp` | 134.29 | 466.61 | 0.8857 | 256.01 | 125.70 | 21.15 | 0 |
 | `cfcmt_lq_fs30m_gp` | 139.31 | 475.32 | 0.8813 | 257.96 | 122.48 | 37.49 | 0 |
+| `cfcmt_lq_fs30m_mp` | 134.29 | 466.61 | 0.8857 | 256.01 | 125.70 | 21.15 | 0 |
 | `cfcmt_lq_fs30m_sagp` | 135.23 | 462.94 | 0.8866 | 257.64 | 124.10 | 23.96 | 0 |
 | `cfcmt_lq_fs60m_mp` | 134.40 | 466.62 | 0.8855 | 256.01 | 125.21 | 21.99 | 0 |
 | `cfcmt_lq_fs60m_sagp` | 133.75 | 460.86 | 0.8874 | 257.64 | 123.03 | 20.57 | 0 |
-| `deconf_dense_h2o_lq_b0_mp` | 141.93 | 481.20 | 0.8815 | 276.17 | 128.10 | 21.53 | 0 |
 | `dense_h2o_lq_b0_mp` | 242.68 | 548.18 | 0.7672 | 576.18 | 130.84 | 21.02 | 0 |
 | `dense_h2o_lq_b0_sagp` | 248.42 | 549.46 | 0.7661 | 592.22 | 129.05 | 23.99 | 1 |
+| `deconf_dense_h2o_lq_b0_mp` | 141.93 | 481.20 | 0.8815 | 276.17 | 128.10 | 21.53 | 0 |
 | `deconf_dense_h2o_lq_b0_sagp` | 148.48 | 478.31 | 0.8729 | 295.10 | 127.08 | 23.25 | 0 |
 | `target_only_lq_fs30m_mp` | 543.00 | 688.87 | 0.6661 | 1459.93 | 142.73 | 26.34 | 0 |
-| `source_placebo_lq_b0_mp` | 142.05 | 486.50 | 0.8796 | 253.38 | 143.34 | 29.43 | 0 |
 | `target_only_lq_fs30m_sagp` | 424.09 | 635.65 | 0.7050 | 1103.42 | 138.90 | 29.95 | 0 |
+| `source_placebo_lq_b0_mp` | 142.05 | 486.50 | 0.8796 | 253.38 | 143.34 | 29.43 | 0 |
 | `source_placebo_lq_b0_sagp` | 136.26 | 475.46 | 0.8881 | 239.12 | 143.70 | 25.96 | 2 |
+
+## Pre-Registered Family 1: Primary 3-City Confirmatory (`cfcmt_lq_b0_mp`)
+
+| Pair | Candidate vs Baseline | Seeds | Wait Diff (s) [95% CI] | Wait Holm-p | Veh-H Diff [95% CI] | Veh-H Holm-p |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: |
+| `b0_mp_vs_cons_gp` | `cfcmt_lq_b0_mp` vs `cons_gp` | `la:2,jinan:2,saltlake:2` | -15.48 [-19.83, -11.14] | 1 | -21.40 [-27.44, -15.36] | 1 |
+| `b0_mp_vs_maxred_cons_gp` | `cfcmt_lq_b0_mp` vs `maxred_cons_gp` | `la:2,jinan:2,saltlake:2` | -15.64 [-21.74, -9.54] | 1 | -20.98 [-28.73, -13.24] | 1 |
+| `b0_mp_vs_cons_mp` | `cfcmt_lq_b0_mp` vs `cons_mp` | `la:2,jinan:2,saltlake:2` | -6.35 [-17.39, +4.70] | 1 | -3.75 [-19.34, +11.83] | 1 |
+| `b0_mp_vs_cons_sagp` | `cfcmt_lq_b0_mp` vs `cons_sagp` | `la:2,jinan:2,saltlake:2` | -3.75 [-9.92, +2.42] | 1 | -4.11 [-8.37, +0.15] | 1 |
+| `b0_mp_vs_dense_mp` | `cfcmt_lq_b0_mp` vs `dense_h2o_lq_b0_mp` | `la:2,jinan:2,saltlake:2` | -108.23 [-115.03, -101.42] | 1 | -81.56 [-82.32, -80.81] | 1 |
+| `b0_mp_vs_deconf_dense_mp` | `cfcmt_lq_b0_mp` vs `deconf_dense_h2o_lq_b0_mp` | `la:2,jinan:2,saltlake:2` | -7.48 [-11.90, -3.06] | 1 | -14.59 [-17.81, -11.38] | 1 |
+| `b0_mp_vs_target_only_mp` | `cfcmt_lq_b0_mp` vs `target_only_lq_fs30m_mp` | `la:2,jinan:2,saltlake:2` | -408.55 [-408.88, -408.22] | 1 | -222.26 [-223.76, -220.76] | 1 |
+| `b0_mp_vs_source_placebo_mp` | `cfcmt_lq_b0_mp` vs `source_placebo_lq_b0_mp` | `la:2,jinan:2,saltlake:2` | -7.60 [-11.67, -3.54] | 1 | -19.89 [-24.37, -15.40] | 1 |
+
+## Pre-Registered Family 3: City-Specific LA Superiority & Non-Inferiority (`margin = +5.0 s`)
+
+| Pair | Candidate vs Baseline | Seeds | Wait Diff (s) [95% CI] | Wait Holm-p | Veh-H Diff [95% CI] | Veh-H Holm-p |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: |
+| `la_b0_mp_vs_cons_gp` | `cfcmt_lq_b0_mp` vs `cons_gp` | `la:2` | -26.13 [-35.39, -16.87] (NI:PASS) | 1 | -36.12 [-48.30, -23.95] | 1 |
+| `la_b0_mp_vs_cons_mp` | `cfcmt_lq_b0_mp` vs `cons_mp` | `la:2` | +1.10 [-28.71, +30.90] (NI:FAIL) | 1 | +15.06 [-25.46, +55.59] | 1 |
+| `la_b0_mp_vs_deconf_dense_mp` | `cfcmt_lq_b0_mp` vs `deconf_dense_h2o_lq_b0_mp` | `la:2` | -20.16 [-30.57, -9.75] (NI:PASS) | 1 | -40.29 [-44.74, -35.84] | 1 |
+| `la_b0_mp_vs_source_placebo_mp` | `cfcmt_lq_b0_mp` vs `source_placebo_lq_b0_mp` | `la:2` | +2.63 [-9.17, +14.42] (NI:FAIL) | 1 | -25.26 [-37.21, -13.31] | 1 |
+| `la_b0_mp_vs_cons_sagp` | `cfcmt_lq_b0_mp` vs `cons_sagp` | `la:2` | +6.12 [-11.96, +24.21] (NI:FAIL) | 1 | +10.63 [-1.08, +22.35] | 1 |
+| `la_fs60m_sagp_vs_cons_sagp` | `cfcmt_lq_fs60m_sagp` vs `cons_sagp` | `la:2` | +7.75 [-6.62, +22.13] (NI:FAIL) | 1 | -2.25 [-5.54, +1.05] | 1 |
 
 ## Paired 3-City Block Sign-Flip Audit: `cfcmt_lq_b0_gp` (candidate minus baseline; negative = better)
 

@@ -335,9 +335,12 @@ def test_frozen_rl_hooks_into_virgin_holm_comparison(tmp_path: Path, monkeypatch
     monkeypatch.setattr(route_a_pipeline, "resolve_target_scenarios", lambda **_: {s: tmp_path / f"{s}.sumocfg" for s in scenarios})
     monkeypatch.setattr(route_a_pipeline, "target_eval_seeds_for_split", lambda fam, *_a, **_kw: (930101,) if fam == "saltlake" else (920101,))
     data_dir = tmp_path / "data"
-    model_path = data_dir / "models/p10_d-1/cfcmt_lq_b0.pkl"
-    model_path.parent.mkdir(parents=True)
-    model_path.write_bytes(b"model")
+    for fname in ("cfcmt_lq_b0.pkl", "cfcmt_lq_fs60m_la.pkl", "cfcmt_lq_fs60m_jinan.pkl", "cfcmt_lq_fs60m_saltlake.pkl"):
+        model_path = data_dir / "models/p10_d-1" / fname
+        model_path.parent.mkdir(parents=True, exist_ok=True)
+        model_path.write_bytes(b"model")
+    law_path = tmp_path / "law.json"
+    law_path.write_text(json.dumps({"recommended_universal_sagp_config": {"law": "spillback_gp", "down_queue_weight": 0.75}}), encoding="utf-8")
     matched = [
         {"scenario": scenario, "seed": seed, "policy": policy, "p_cv": 0.10, "mean_waiting_sec": 100.0, "system_vehicle_hours": 180.0}
         for scenario, seed in ((scenarios[0], 920101), (scenarios[1], 920101), (scenarios[3], 930101))
@@ -351,16 +354,158 @@ def test_frozen_rl_hooks_into_virgin_holm_comparison(tmp_path: Path, monkeypatch
         {**matched[0], "policy": "mplight_cv_ep2"},
         {**matched[0], "p_cv": 0.25},
     ]}), encoding="utf-8")
+
+    # Unconditional virgin control-law-json guard (even for MP-only calls)
+    with pytest.raises(ValueError, match="control-law-json"):
+        run_eval_closed_loop(
+            data_dir=data_dir, result_dir=tmp_path / "results_no_law", staged_scenarios_dir=tmp_path, ext_targets_dir=tmp_path,
+            eval_split="virgin", frozen_rl_json=frozen_path, workers=1, policies=("cfcmt_lq_b0_mp", "cons_gp"), worker_fn=_mock_eval_worker,
+        )
+    # Invalid control-law JSON (e.g. passing frozen RL archive) must fail closed
+    with pytest.raises(ValueError, match="Invalid control-law JSON"):
+        load_control_law_config(frozen_path)
+
     summary = run_eval_closed_loop(
         data_dir=data_dir, result_dir=tmp_path / "results", staged_scenarios_dir=tmp_path, ext_targets_dir=tmp_path,
-        eval_split="virgin", frozen_rl_json=frozen_path, workers=1, policies=("cfcmt_lq_b0_gp", "cons_gp"), worker_fn=_mock_eval_worker,
+        eval_split="virgin", control_law_json=law_path, frozen_rl_json=frozen_path, workers=1,
+        policies=("cfcmt_lq_b0_mp", "cfcmt_lq_fs60m_sagp", "cons_gp", "cons_sagp"), worker_fn=_mock_eval_worker,
     )
     frozen_rows = [row for row in summary["rows"] if "mplight" in row["policy"]]
     assert len(frozen_rows) == len(matched)
-    comparisons = summary["paired_audits"]["cfcmt_lq_b0_gp"]["comparisons"]
-    assert set(comparisons) == {"cons_gp", "mplight_cv_ep16"}
-    paired_wait = comparisons["mplight_cv_ep16"]["mean_waiting_sec"]
+    # Family 1 excludes mplight_cv_ep16; Family 2 holds the dedicated 2-comparison ep16 family
+    assert "mplight_cv_ep16" not in summary["paired_audits"]["cfcmt_lq_b0_mp"]["comparisons"]
+    fam2 = summary["pre_registered_families"]["family2_frozen_rl_ep16_10seed"]["comparisons"]
+    assert set(fam2) == {"b0_mp_vs_mplight_cv_ep16", "fs60m_sagp_vs_mplight_cv_ep16"}
+    paired_wait = fam2["b0_mp_vs_mplight_cv_ep16"]["mean_waiting_sec"]
     matching_scenarios = {row["scenario"] for row in matched}
-    candidate_wait = [row["mean_waiting_sec"] for row in summary["rows"] if row["policy"] == "cfcmt_lq_b0_gp" and row["scenario"] in matching_scenarios]
+    candidate_wait = [row["mean_waiting_sec"] for row in summary["rows"] if row["policy"] == "cfcmt_lq_b0_mp" and row["scenario"] in matching_scenarios]
     assert paired_wait["mean_diff"] == pytest.approx(np.mean(candidate_wait) - 100.0, abs=1e-4)
     assert "holm_p" in paired_wait
+    # Family 3 LA precision + non-inferiority is populated
+    fam3 = summary["pre_registered_families"]["family3_la_precision"]["comparisons"]
+    assert "la_b0_mp_vs_cons_gp" in fam3
+    assert "non_inferior_ci95" in fam3["la_b0_mp_vs_cons_sagp"]["mean_waiting_sec"]
+
+
+def test_preconf_fail_closed_guards_and_pooled_quantiles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from experiments.tsc_latent_queue_transfer_20261203.cfcmt_lq_model import fit_empirical_bayes_mechanism_adapter
+    from experiments.tsc_latent_queue_transfer_20261203.stage0_dev_diagnostic import _pooled_quantiles_from_hist
+    from experiments.tsc_latent_queue_transfer_20261203.stats_audit import (
+        summarize_experiment_c_draws,
+        summarize_experiment_d_penetration,
+    )
+
+    # 1. NaN p_cv in frozen RL archive must fail closed
+    nan_rl = tmp_path / "nan_rl.json"
+    nan_rl.write_text('{"rows": [{"scenario": "la_1x4", "seed": 920101, "policy": "mplight_cv_ep16", "p_cv": NaN, "mean_waiting_sec": 10.0, "system_vehicle_hours": 20.0}]}', encoding="utf-8")
+    with pytest.raises(ValueError, match="non-finite p_cv"):
+        route_a_pipeline._load_frozen_rl_rows(nan_rl, eval_cells={("la_1x4", 920101)}, p_cv=0.10)
+
+    # 2. Strict seed provenance: missing seed_ids, subset seeds, and fractional seeds must fail closed
+    ds = _make_synthetic_dataset(n_rows=40, domains=("hangzhou",), seeds=(2027, 3037), rng_seed=7)
+    route_a_pipeline._validate_dataset_schema(ds, context="ok", expected_seeds=(2027, 3037))
+    ds_no_seeds = {k: v for k, v in ds.items() if k != "seed_ids"}
+    with pytest.raises(ValueError, match="missing required 'seed_ids'"):
+        route_a_pipeline._validate_dataset_schema(ds_no_seeds, context="no_seeds", expected_seeds=(2027, 3037))
+    ds_subset = {**ds, "seed_ids": np.full(40, 2027, dtype=np.int32)}
+    with pytest.raises(ValueError, match="seed_ids mismatch"):
+        route_a_pipeline._validate_dataset_schema(ds_subset, context="subset", expected_seeds=(2027, 3037))
+    ds_frac = {**ds, "seed_ids": np.where(np.arange(40) % 2 == 0, 2027.9, 3037.0)}
+    with pytest.raises(ValueError, match="non-integer seed_ids"):
+        route_a_pipeline._validate_dataset_schema(ds_frac, context="frac", expected_seeds=(2027, 3037))
+
+    # 3. Runtime SUMO mismatch must NEVER be swallowed even with all checkpoints present
+    import cf_h2o.sumo_runtime as sr
+    monkeypatch.setattr(sr, "load_libsumo", lambda: (_ for _ in ()).throw(RuntimeError("libsumo version mismatch: expected '1.22.0', found '1.25.0'")))
+    with pytest.raises(RuntimeError, match="version mismatch"):
+        route_a_pipeline._detect_runtime_sumo_version()
+
+    # 4. Stage-0 pooled histogram percentiles & exact max (never mean of per-seed percentiles/max)
+    s1 = np.zeros(100, dtype=np.float64)
+    s2 = np.concatenate([np.full(85, 20.0), np.full(14, 65.0), np.array([100.0])])
+    h1 = np.bincount(np.clip(np.rint(s1 * 10.0).astype(np.int64), 0, 1000), minlength=1001)
+    h2 = np.bincount(np.clip(np.rint(s2 * 10.0).astype(np.int64), 0, 1000), minlength=1001)
+    q_pooled = _pooled_quantiles_from_hist(h1 + h2, pooled_max=max(float(s1.max()), float(s2.max())))
+    assert q_pooled["max"] == pytest.approx(100.0)
+    assert q_pooled["p95"] == pytest.approx(65.0)
+    assert q_pooled["p50"] == pytest.approx(0.0)
+
+    # 4b. Confirmation contract guards fail closed on wrong seed count / missing frozen RL
+    with pytest.raises(ValueError, match="expanded_virgin_count=20"):
+        route_a_pipeline._validate_confirmation_contract(
+            confirmation_mode="main_20seed",
+            eval_split="virgin",
+            p_cv=0.10,
+            adapt_draw_index=-1,
+            expanded_virgin_count=10,
+            control_law_json=tmp_path / "law.json",
+            sagp_cfg=route_a_pipeline.UNIVERSAL_LAW_SPECS["sagp_strong"],
+            frozen_rl_json=tmp_path / "rl.json",
+        )
+    with pytest.raises(ValueError, match="frozen-rl-json"):
+        route_a_pipeline._validate_confirmation_contract(
+            confirmation_mode="main_20seed",
+            eval_split="virgin",
+            p_cv=0.10,
+            adapt_draw_index=-1,
+            expanded_virgin_count=20,
+            control_law_json=tmp_path / "law.json",
+            sagp_cfg=route_a_pipeline.UNIVERSAL_LAW_SPECS["sagp_strong"],
+            frozen_rl_json=None,
+        )
+
+    # 5. OOF best candidate tracks true fitted best (never falsely tied to prior) and rejects zero-gain tiny-MSE fits
+    anc = np.zeros(20, dtype=np.float64)
+    d_zero = np.array([1e-7, -1e-7] * 10, dtype=np.float64)
+    y_tiny = np.array([1e-7, -1e-7] * 10, dtype=np.float64) + 1e-7 * np.array([1.0] * 10 + [-1.0] * 10)
+    adp = fit_empirical_bayes_mechanism_adapter(
+        mechanism="moving",
+        y_true=y_tiny,
+        anchor=anc,
+        delta_src=d_zero,
+        lb=np.full(20, -1.0),
+        ub=np.ones(20),
+        group_ids=np.array([5057] * 10 + [6067] * 10),
+        shrinkage_grid=(10.0,),
+        min_rel_oof_improvement=0.05,
+    )
+    assert adp.a == pytest.approx(1.0) and adp.b == pytest.approx(0.0)
+    assert adp.oof_mse_best_candidate is not None
+    assert adp.oof_mse_best_candidate > adp.oof_mse_before
+    # Verify worse fitted candidate logs true fitted OOF MSE (> prior), not tied to prior
+    y_worse = np.array([1.0] * 10 + [-1.0] * 10, dtype=np.float64)
+    adp_worse = fit_empirical_bayes_mechanism_adapter(
+        mechanism="moving",
+        y_true=y_worse,
+        anchor=np.zeros(20),
+        delta_src=np.zeros(20),
+        lb=np.full(20, -10.0),
+        ub=np.full(20, 10.0),
+        group_ids=np.array([5057] * 10 + [6067] * 10),
+        shrinkage_grid=(0.1,),
+        min_rel_oof_improvement=0.05,
+    )
+    assert adp_worse.a == pytest.approx(1.0) and adp_worse.b == pytest.approx(0.0)
+    assert adp_worse.oof_mse_best_candidate is not None
+    assert adp_worse.oof_mse_best_candidate > adp_worse.oof_mse_before
+
+    # 6. Experiment C & D aggregators
+    draw_summ = {
+        d: {
+            "city_tables": {
+                "equal_weight_3city": {
+                    "cfcmt_lq_fs30m_mp": {"mean_waiting_sec": 130.0 + d, "system_vehicle_hours": 450.0 + d, "completion_ratio": 0.90},
+                },
+                "by_city": {c: {"cfcmt_lq_fs30m_mp": {"mean_waiting_sec": 130.0 + d}} for c in ("la", "jinan", "saltlake")},
+            },
+            "rows": [{"policy": "cfcmt_lq_fs30m_mp", "completion_ratio": 0.90}],
+        }
+        for d in (0, 1, 2)
+    }
+    b0_ref = {"city_tables": {"equal_weight_3city": {"cfcmt_lq_b0_mp": {"mean_waiting_sec": 132.0}}}}
+    c_out = summarize_experiment_c_draws(draw_summ, b0_reference_summary=b0_ref, policies=("cfcmt_lq_fs30m_mp",))
+    assert c_out["by_policy"]["cfcmt_lq_fs30m_mp"]["collapse_draws"] == 0
+    assert c_out["by_policy"]["cfcmt_lq_fs30m_mp"]["across_draw_mean_wait_s"] == pytest.approx(131.0)
+    assert c_out["by_policy"]["cfcmt_lq_fs30m_mp"]["delta_vs_b0_wait_s"] == pytest.approx(-1.0)
+    d_out = summarize_experiment_d_penetration({0.05: draw_summ[0], 0.10: draw_summ[1]})
+    assert d_out["p_cv_grid"] == [0.05, 0.1]

@@ -80,7 +80,7 @@ No per-target-city tuning! Every analytical law is tested identically across ALL
 3. **Architecture-Matched & Physics-Matched Controls**:
    - `Oracle-GP`, `Oracle-SAGP` (100% full-state ceilings)
    - `Cons-GP`, `MaxRed-Cons-GP`, `Cons-SAGP` (pure physics estimators)
-   - `Dense-H2O-LQ` (monolithic non-factored estimator with matched capacity & data)
+   - `Dense-H2O-LQ` (unfactored full-feature 3-head residual estimator with matched capacity, anchors, bounds, and static geometry) & `Deconfounded-Dense-H2O-LQ` (same unfactored 3-head dense estimator with static geometry excluded, isolating head-specific causal parent factoring vs static-geometry deconfounding)
    - `Target-Only-LQ` (same passive target budget, 0 source data)
    - `Source-Placebo-LQ` (permuted source labels)
    - Frozen `MPLight-CV (ep16)`, `Trans-MPLight-CV (source-only / ep2)`, and old `CFCMT (B=0/6/36)` from `experiments/tsc_partial_cv_pilot_20261118/`.

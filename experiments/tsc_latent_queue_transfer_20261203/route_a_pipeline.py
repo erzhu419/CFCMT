@@ -78,8 +78,13 @@ from experiments.tsc_latent_queue_transfer_20261203.stage0_dev_diagnostic import
 )
 from experiments.tsc_latent_queue_transfer_20261203.stats_audit import (
     build_city_summary_tables,
+    build_pre_registered_confirmation_audits,
     paired_three_city_audit,
+    render_experiment_c_report_md,
+    render_experiment_d_report_md,
     render_version_report_md,
+    summarize_experiment_c_draws,
+    summarize_experiment_d_penetration,
 )
 
 CLOSED_LOOP_POLICIES: tuple[str, ...] = (
@@ -131,12 +136,25 @@ def _p_tag(p_cv: float) -> str:
     return f"p{int(round(float(p_cv) * 100))}"
 
 
+VALID_CONTROL_LAWS: frozenset[str] = frozenset(("exact_gp", "spillback_gp", "max_pressure"))
+
+
 def load_control_law_config(control_law_json: Path | None) -> AnalyticalPressureConfig:
-    """Resolve universal SAGP control law from JSON (raw config or Stage-0 summary)."""
+    """Resolve universal SAGP control law from JSON (raw config or Stage-0 summary), fail-closed."""
     if control_law_json is None:
         return UNIVERSAL_LAW_SPECS["sagp_strong"]
     raw = json.loads(Path(control_law_json).read_text(encoding="utf-8"))
-    cfg_dict = raw.get("recommended_universal_sagp_config", raw)
+    if not isinstance(raw, dict):
+        raise ValueError(f"Control-law JSON {control_law_json} must decode to a JSON object.")
+    if "recommended_universal_sagp_config" in raw:
+        cfg_dict = raw["recommended_universal_sagp_config"]
+    else:
+        cfg_dict = raw
+    if not isinstance(cfg_dict, dict) or cfg_dict.get("law") not in VALID_CONTROL_LAWS:
+        raise ValueError(
+            f"Invalid control-law JSON {control_law_json}: expected a valid 'law' in "
+            f"{sorted(VALID_CONTROL_LAWS)} or a Stage-0 'recommended_universal_sagp_config' object."
+        )
     allowed = {k: cfg_dict[k] for k in AnalyticalPressureConfig.__dataclass_fields__ if k in cfg_dict}
     return AnalyticalPressureConfig(**allowed)
 
@@ -147,7 +165,7 @@ def _validate_dataset_schema(
     context: str,
     expected_seeds: Sequence[int] | None = None,
 ) -> None:
-    """Fail closed if a cached NPZ has stale v2/v1 feature widths or wrong seed partition."""
+    """Fail closed if a cached NPZ has stale v2/v1 feature widths or incomplete/malformed seed provenance."""
     for key, width in EXPECTED_FEATURE_WIDTHS.items():
         if key not in ds:
             raise ValueError(f"{context}: missing required feature array {key!r}")
@@ -157,12 +175,17 @@ def _validate_dataset_schema(
                 f"{context}: {key} width mismatch (expected {width}, got shape {arr.shape}). "
                 "Rerun collection into a clean data directory."
             )
-    if expected_seeds is not None and "seed_ids" in ds:
-        found = {int(s) for s in np.unique(ds["seed_ids"])}
-        allowed = {int(s) for s in expected_seeds}
-        if not found or not found.issubset(allowed):
+    if expected_seeds is not None:
+        if "seed_ids" not in ds:
+            raise ValueError(f"{context}: missing required 'seed_ids' array for provenance check.")
+        raw_seeds = np.asarray(ds["seed_ids"], dtype=np.float64)
+        if raw_seeds.size == 0 or not np.all(np.isfinite(raw_seeds)) or not np.all(raw_seeds == np.floor(raw_seeds)):
+            raise ValueError(f"{context}: malformed or non-integer seed_ids encountered.")
+        found = {int(s) for s in np.unique(raw_seeds)}
+        expected = {int(s) for s in expected_seeds}
+        if found != expected:
             raise ValueError(
-                f"{context}: unexpected seed_ids {sorted(found)} (expected subset of {sorted(allowed)})"
+                f"{context}: seed_ids mismatch (found {sorted(found)}, expected exact {sorted(expected)})"
             )
 
 
@@ -412,10 +435,25 @@ def eval_closed_loop_cell_worker(task: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _result_dir_byte_cap(result_dir: Path, *, eval_split: str = "dev") -> int:
+    if eval_split == "virgin":
+        return MAX_RESULT_DIR_BYTES_EXPANDED
+    existing = result_dir / "closed_loop_summary.json"
+    if existing.is_file():
+        try:
+            head = existing.read_text(encoding="utf-8")[:512]
+            if '"eval_split":"virgin"' in head or '"eval_split": "virgin"' in head:
+                return MAX_RESULT_DIR_BYTES_EXPANDED
+        except OSError:
+            pass
+    return MAX_RESULT_DIR_BYTES_DEFAULT
+
+
 def _run_collection_stage(
     *, stage: str, tasks: list[dict[str, Any]], merge_groups: Mapping[str, list[Path]],
     result_dir: Path, workers: int, enable_resume: bool, manifest_meta: Mapping[str, Any],
     worker_fn: Any = collect_passive_rollout_worker,
+    eval_split: str = "dev",
 ) -> dict[str, Any]:
     array_keys = NPZ_ARRAY_KEYS + (CONS_GP_ESTIMATES_KEY,) if stage == "collect_target_adapt" else NPZ_ARRAY_KEYS
     pending, rows = [], []
@@ -428,7 +466,13 @@ def _run_collection_stage(
                         d[k].ndim == 2 and int(d[k].shape[1]) == w
                         for k, w in EXPECTED_FEATURE_WIDTHS.items()
                     )
-                    seeds_ok = set(np.unique(d["seed_ids"]).tolist()) == {int(t["seed"])}
+                    raw_s = np.asarray(d["seed_ids"], dtype=np.float64)
+                    seeds_ok = (
+                        raw_s.size > 0
+                        and bool(np.all(np.isfinite(raw_s)))
+                        and bool(np.all(raw_s == np.floor(raw_s)))
+                        and {int(s) for s in np.unique(raw_s)} == {int(t["seed"])}
+                    )
                     if widths_ok and seeds_ok:
                         rows.append({"scenario": t["scenario"], "domain": t["domain"], "seed": t["seed"], "n_rows": int(d["y_halted"].shape[0]), "state_restores": 0})
                         continue
@@ -446,11 +490,11 @@ def _run_collection_stage(
     merged_counts = {lbl: _concat_npz_files(paths, Path(lbl), array_keys) for lbl, paths in merge_groups.items()}
     manifest = {**manifest_meta, "stage": stage, "state_restores": 0, "total_rollouts": len(rows), "total_rows": sum(r["n_rows"] for r in rows), "merged_dataset_rows": merged_counts, "rollouts": sorted(rows, key=lambda x: (str(x["scenario"]), int(x["seed"])))}
     (result_dir / f"{stage}_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    audit_result_dir_hygiene(result_dir)
+    audit_result_dir_hygiene(result_dir, max_total_bytes=_result_dir_byte_cap(result_dir, eval_split=eval_split))
     return manifest
 
 
-def run_fit_models(*, data_dir: Path, result_dir: Path, p_cv: float = 0.10, adapt_draw_index: int = -1, random_state: int = 42) -> dict[str, Any]:
+def run_fit_models(*, data_dir: Path, result_dir: Path, p_cv: float = 0.10, adapt_draw_index: int = -1, random_state: int = 42, eval_split: str = "dev") -> dict[str, Any]:
     """Train zero-shot, few-shot (15m/30m/60m), and matched baselines; save `.pkl` strictly in `--data-dir`."""
     d_dir, r_dir = validate_data_and_result_dirs(data_dir, result_dir)
     ptag = _p_tag(p_cv)
@@ -482,7 +526,10 @@ def run_fit_models(*, data_dir: Path, result_dir: Path, p_cv: float = 0.10, adap
     for fam in TARGET_FAMILIES:
         t_path = ds_dir / f"target_adapt_{fam}_{ptag}_d{adapt_draw_index}.npz"
         if not t_path.is_file():
-            continue
+            raise FileNotFoundError(
+                f"Missing required target adaptation dataset for family {fam!r}: {t_path}. "
+                "Refusing to skip family or leave stale few-shot models in place."
+            )
         with np.load(t_path, allow_pickle=False) as t_npz:
             t_full = {k: t_npz[k] for k in t_npz.files}
         _validate_dataset_schema(
@@ -543,7 +590,7 @@ def run_fit_models(*, data_dir: Path, result_dir: Path, p_cv: float = 0.10, adap
 
     summary = {"stage": "fit_models", "p_cv": float(p_cv), "adapt_draw_index": int(adapt_draw_index), "source_rows": int(src_ds["y_halted"].shape[0]), "by_family": by_family, "adapt_diagnostics": adapt_diagnostics}
     (r_dir / "offline_model_audit.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-    audit_result_dir_hygiene(r_dir)
+    audit_result_dir_hygiene(r_dir, max_total_bytes=_result_dir_byte_cap(r_dir, eval_split=eval_split))
     return summary
 
 
@@ -610,7 +657,10 @@ def _load_frozen_rl_rows(
             continue
         if "p_cv" not in row:
             raise ValueError(f"Frozen RL row missing explicit p_cv in {path}: {row}")
-        if abs(float(row["p_cv"]) - float(p_cv)) > 1e-9:
+        row_p_cv = float(row["p_cv"])
+        if not math.isfinite(row_p_cv):
+            raise ValueError(f"Frozen RL row has non-finite p_cv in {path}: {row}")
+        if abs(row_p_cv - float(p_cv)) > 1e-9:
             continue
         scenario, seed = str(row["scenario"]), int(row["seed"])
         if (scenario, seed) not in eval_cells:
@@ -624,7 +674,9 @@ def _load_frozen_rl_rows(
             "mean_waiting_sec": float(row["mean_waiting_sec"]), "system_vehicle_hours": float(row["system_vehicle_hours"]),
             **{k: row[k] for k in ("completion_ratio", "switch_count", "spillback_occ40_frac", "collision_incidents", "starting_teleports") if k in row},
         })
-    if require_complete_cells:
+    if require_complete_cells is not None:
+        if not require_complete_cells:
+            raise ValueError(f"Frozen RL completeness check requires non-empty benchmark cells for {path}")
         ep16_cells = {(r["scenario"], int(r["seed"])) for r in matched if r["policy"] == "mplight_cv_ep16"}
         missing = sorted(require_complete_cells - ep16_cells)
         if missing:
@@ -635,13 +687,56 @@ def _load_frozen_rl_rows(
 
 
 def _detect_runtime_sumo_version() -> str:
-    expected = os.environ.get("CFCMT_EXPECTED_SUMO_VERSION", "").strip()
-    try:
-        from cf_h2o.sumo_runtime import libsumo_version, load_libsumo
+    """Verify libsumo runtime and version pin fail-closed (never swallow version mismatches)."""
+    from cf_h2o.sumo_runtime import libsumo_version, load_libsumo
 
-        return libsumo_version(load_libsumo())
-    except Exception:
-        return expected or "unverified_mock"
+    return libsumo_version(load_libsumo())
+
+
+def _validate_confirmation_contract(
+    *,
+    confirmation_mode: str,
+    eval_split: str,
+    p_cv: float,
+    adapt_draw_index: int,
+    expanded_virgin_count: int,
+    control_law_json: Path | None,
+    sagp_cfg: AnalyticalPressureConfig,
+    frozen_rl_json: Path | None,
+) -> None:
+    if confirmation_mode == "none":
+        return
+    if eval_split != "virgin":
+        raise ValueError(f"--confirmation-mode={confirmation_mode!r} requires --eval-split=virgin.")
+    if control_law_json is None:
+        raise ValueError(f"--confirmation-mode={confirmation_mode!r} requires an explicit --control-law-json.")
+    if confirmation_mode == "main_20seed":
+        if int(expanded_virgin_count) != 20:
+            raise ValueError(f"main_20seed requires expanded_virgin_count=20, got {expanded_virgin_count}")
+        if abs(float(p_cv) - 0.10) > 1e-9:
+            raise ValueError(f"main_20seed requires p_cv=0.10, got {p_cv}")
+        if int(adapt_draw_index) != -1:
+            raise ValueError(f"main_20seed requires adapt_draw_index=-1, got {adapt_draw_index}")
+        if sagp_cfg.law != "spillback_gp" or abs(float(sagp_cfg.down_queue_weight) - 0.75) > 1e-9:
+            raise ValueError(
+                f"main_20seed requires frozen Stage-0 sagp_strong (down_queue_weight=0.75), got {sagp_cfg}"
+            )
+        if frozen_rl_json is None:
+            raise ValueError("main_20seed requires --frozen-rl-json for exact 60/60 ep16 pairing.")
+    elif confirmation_mode == "exp_c_draw":
+        if int(adapt_draw_index) not in (0, 1, 2):
+            raise ValueError(f"exp_c_draw requires adapt_draw_index in {{0, 1, 2}}, got {adapt_draw_index}")
+        if int(expanded_virgin_count) not in (0, 10):
+            raise ValueError(f"exp_c_draw requires 10-seed benchmark panel (expanded_virgin_count in {{0, 10}}), got {expanded_virgin_count}")
+        if abs(float(p_cv) - 0.10) > 1e-9:
+            raise ValueError(f"exp_c_draw requires p_cv=0.10, got {p_cv}")
+    elif confirmation_mode == "exp_d_penetration":
+        if int(expanded_virgin_count) not in (0, 10):
+            raise ValueError(f"exp_d_penetration requires 10-seed benchmark panel, got {expanded_virgin_count}")
+        if not any(abs(float(p_cv) - x) <= 1e-9 for x in (0.05, 0.10, 0.20, 0.50, 1.00)):
+            raise ValueError(f"exp_d_penetration requires p_cv in {{0.05, 0.10, 0.20, 0.50, 1.00}}, got {p_cv}")
+    else:
+        raise ValueError(f"Unknown confirmation_mode: {confirmation_mode!r}")
 
 
 def run_eval_closed_loop(
@@ -650,20 +745,31 @@ def run_eval_closed_loop(
     control_law_json: Path | None = None, enable_resume: bool = True,
     adapt_draw_index: int = -1, expanded_virgin_count: int = 0,
     frozen_rl_json: Path | None = None,
+    confirmation_mode: str = "none",
     policies: Sequence[str] = CLOSED_LOOP_POLICIES,
     worker_fn: Any = eval_closed_loop_cell_worker,
 ) -> dict[str, Any]:
     """Run closed-loop target evaluation and write compact summary + `version_report.md`."""
     d_dir, r_dir = validate_data_and_result_dirs(data_dir, result_dir)
-    if eval_split == "virgin" and control_law_json is None and any(str(p).endswith("_sagp") for p in policies):
+    if eval_split == "virgin" and control_law_json is None:
         raise ValueError(
-            "Virgin confirmation with SAGP policies requires an explicit --control-law-json from Stage-0."
+            "Virgin confirmation unconditionally requires an explicit validated --control-law-json from Stage-0."
         )
+    sagp_cfg = load_control_law_config(control_law_json)
+    _validate_confirmation_contract(
+        confirmation_mode=confirmation_mode,
+        eval_split=eval_split,
+        p_cv=p_cv,
+        adapt_draw_index=adapt_draw_index,
+        expanded_virgin_count=expanded_virgin_count,
+        control_law_json=control_law_json,
+        sagp_cfg=sagp_cfg,
+        frozen_rl_json=frozen_rl_json,
+    )
     ptag = _p_tag(p_cv)
     m_dir = d_dir / "models" / f"{ptag}_d{adapt_draw_index}"
     ckpt_dir = d_dir / f"eval_ckpts_{eval_split}_{ptag}_d{adapt_draw_index}"
     ckpt_dir.mkdir(parents=True, exist_ok=True)
-    sagp_cfg = load_control_law_config(control_law_json)
     runtime_sumo_ver = (
         _detect_runtime_sumo_version()
         if worker_fn is eval_closed_loop_cell_worker
@@ -710,11 +816,13 @@ def run_eval_closed_loop(
             )
             if (scen, seed) in eval_cells
         }
+        if confirmation_mode == "main_20seed" and len(bench_cells) != 60:
+            raise ValueError(f"main_20seed requires exact 60 benchmark cells, got {len(bench_cells)}")
         frozen_rows = _load_frozen_rl_rows(
             frozen_rl_json,
             eval_cells=eval_cells,
             p_cv=p_cv,
-            require_complete_cells=bench_cells if len(bench_cells) == 60 else None,
+            require_complete_cells=bench_cells if (confirmation_mode == "main_20seed" or len(bench_cells) == 60) else None,
         )
 
     completed, pending = [], []
@@ -761,9 +869,8 @@ def run_eval_closed_loop(
         "dense_h2o_lq_b0_sagp", "deconf_dense_h2o_lq_b0_sagp",
         "target_only_lq_fs30m_sagp", "source_placebo_lq_b0_sagp",
     )
-    if any(row["policy"] == "mplight_cv_ep16" for row in frozen_rows):
-        baselines_mp += ("mplight_cv_ep16",)
-        baselines_sagp += ("mplight_cv_ep16",)
+    # Keep paired_audits on homogeneous comparator sets; frozen 10-seed ep16 is audited
+    # strictly in its pre-registered 2-comparison Family 2 inside pre_registered_families.
     paired = {
         cand: paired_three_city_audit(
             completed,
@@ -782,14 +889,23 @@ def run_eval_closed_loop(
         )
         if cand in tables["policies"]
     }
+    pre_registered_families = build_pre_registered_confirmation_audits(completed)
     offline_path = r_dir / "offline_model_audit.json"
     offline_audit = json.loads(offline_path.read_text(encoding="utf-8")) if offline_path.is_file() else None
     sorted_rows = sorted(completed, key=lambda r: (str(r["scenario"]), int(r["seed"]), str(r["policy"])))
     summary = {
-        "stage": "eval_closed_loop", "eval_split": eval_split, "p_cv": float(p_cv),
-        "adapt_draw_index": int(adapt_draw_index), "sumo_version": runtime_sumo_ver,
+        "stage": "eval_closed_loop",
+        "confirmation_mode": confirmation_mode,
+        "eval_split": eval_split,
+        "p_cv": float(p_cv),
+        "adapt_draw_index": int(adapt_draw_index),
+        "expanded_virgin_count": int(expanded_virgin_count),
+        "sumo_version": runtime_sumo_ver,
         "universal_sagp_config": asdict(sagp_cfg),
-        "city_tables": tables, "paired_audits": paired, "cell_count": len(completed),
+        "city_tables": tables,
+        "pre_registered_families": pre_registered_families,
+        "paired_audits": paired,
+        "cell_count": len(completed),
         "rows": sorted_rows,
     }
     if len(completed) > 400:
@@ -802,23 +918,48 @@ def run_eval_closed_loop(
         )
     report_md = render_version_report_md(
         title=f"Route-A CFCMT-LQ Evaluation Report ({eval_split})",
-        metadata={"eval_split": eval_split, "p_cv": p_cv, "adapt_draw_index": adapt_draw_index, "sagp_law": sagp_cfg.law, "cells": len(completed)},
-        city_tables=tables, paired_audits=paired, offline_audit=offline_audit,
+        metadata={
+            "confirmation_mode": confirmation_mode,
+            "eval_split": eval_split,
+            "p_cv": p_cv,
+            "adapt_draw_index": adapt_draw_index,
+            "expanded_virgin_count": expanded_virgin_count,
+            "sumo_version": runtime_sumo_ver,
+            "sagp_law": sagp_cfg.law,
+            "cells": len(completed),
+        },
+        city_tables=tables,
+        pre_registered_families=pre_registered_families,
+        paired_audits=paired,
+        offline_audit=offline_audit,
     )
     (r_dir / "version_report.md").write_text(report_md, encoding="utf-8")
-    result_cap = MAX_RESULT_DIR_BYTES_EXPANDED if eval_split == "virgin" else MAX_RESULT_DIR_BYTES_DEFAULT
-    audit_result_dir_hygiene(r_dir, max_total_bytes=result_cap)
+    audit_result_dir_hygiene(r_dir, max_total_bytes=_result_dir_byte_cap(r_dir, eval_split=eval_split))
     return summary
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--stage", required=True, choices=("collect_source", "collect_target_adapt", "fit_models", "eval_closed_loop", "all_pilot"))
+    p.add_argument(
+        "--stage",
+        required=True,
+        choices=(
+            "collect_source",
+            "collect_target_adapt",
+            "fit_models",
+            "eval_closed_loop",
+            "all_pilot",
+            "summarize_exp_c",
+            "summarize_exp_d",
+        ),
+    )
     p.add_argument("--data-dir", type=Path, default=DEFAULT_ROUTE_A_DATA_DIR)
     p.add_argument("--result-dir", type=Path, default=DEFAULT_ROUTE_A_RESULT_DIR)
     p.add_argument("--workers", type=int, default=12)
     p.add_argument("--p-cv", type=float, default=0.10)
     p.add_argument("--eval-split", choices=("dev", "virgin"), default="dev")
+    p.add_argument("--confirmation-mode", choices=("none", "main_20seed", "exp_c_draw", "exp_d_penetration"), default="none")
+    p.add_argument("--policies", type=str, default="")
     p.add_argument("--control-law-json", type=Path, default=None)
     p.add_argument("--frozen-rl-json", type=Path, default=None)
     p.add_argument("--enable-resume", action="store_true")
@@ -827,22 +968,67 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--ext-targets-dir", type=Path, default=DEFAULT_EXT_TARGETS_DIR)
     p.add_argument("--adapt-draw-index", type=int, default=-1)
     p.add_argument("--expanded-virgin-count", type=int, default=0)
+    p.add_argument("--exp-c-draw-jsons", type=str, default="")
+    p.add_argument("--b0-summary-json", type=Path, default=None)
+    p.add_argument("--exp-d-jsons", type=str, default="")
     return p
+
+
+def _parse_policy_list(spec: str) -> tuple[str, ...]:
+    if not spec.strip():
+        return CLOSED_LOOP_POLICIES
+    selected = tuple(p.strip() for p in spec.split(",") if p.strip())
+    unknown = [p for p in selected if p not in CLOSED_LOOP_POLICIES]
+    if unknown:
+        raise ValueError(f"Unknown policy names in --policies: {unknown}")
+    return selected
 
 
 def main(argv: Sequence[str] | None = None) -> None:
     args = build_arg_parser().parse_args(argv)
+    if args.stage == "summarize_exp_c":
+        r_dir = args.result_dir.resolve()
+        r_dir.mkdir(parents=True, exist_ok=True)
+        draw_map: dict[int, dict[str, Any]] = {}
+        for item in (x.strip() for x in args.exp_c_draw_jsons.split(",") if x.strip()):
+            d_str, p_str = item.split("=", 1)
+            draw_map[int(d_str)] = json.loads(Path(p_str).read_text(encoding="utf-8"))
+        b0_ref = json.loads(args.b0_summary_json.read_text(encoding="utf-8")) if args.b0_summary_json else None
+        summ = summarize_experiment_c_draws(draw_map, b0_reference_summary=b0_ref)
+        (r_dir / "experiment_c_summary.json").write_text(json.dumps(summ, indent=2) + "\n", encoding="utf-8")
+        (r_dir / "experiment_c_report.md").write_text(render_experiment_c_report_md(summ), encoding="utf-8")
+        audit_result_dir_hygiene(r_dir, max_total_bytes=MAX_RESULT_DIR_BYTES_EXPANDED)
+        return
+    if args.stage == "summarize_exp_d":
+        r_dir = args.result_dir.resolve()
+        r_dir.mkdir(parents=True, exist_ok=True)
+        p_map: dict[float, dict[str, Any]] = {}
+        for item in (x.strip() for x in args.exp_d_jsons.split(",") if x.strip()):
+            p_str, path_str = item.split("=", 1)
+            p_map[float(p_str)] = json.loads(Path(path_str).read_text(encoding="utf-8"))
+        summ = summarize_experiment_d_penetration(p_map)
+        (r_dir / "experiment_d_summary.json").write_text(json.dumps(summ, indent=2) + "\n", encoding="utf-8")
+        (r_dir / "experiment_d_report.md").write_text(render_experiment_d_report_md(summ), encoding="utf-8")
+        audit_result_dir_hygiene(r_dir, max_total_bytes=MAX_RESULT_DIR_BYTES_EXPANDED)
+        return
+
     d_dir, r_dir = validate_data_and_result_dirs(args.data_dir, args.result_dir)
     ptag = _p_tag(args.p_cv)
+    selected_policies = _parse_policy_list(args.policies)
     stages = ("collect_source", "collect_target_adapt", "fit_models", "eval_closed_loop") if args.stage == "all_pilot" else (args.stage,)
 
     for st in stages:
         if st == "collect_source":
+            out_npz = d_dir / "datasets" / f"source_passive_{ptag}.npz"
+            if args.stage == "all_pilot" and int(args.adapt_draw_index) >= 0 and out_npz.is_file():
+                with np.load(out_npz, allow_pickle=False) as existing_src:
+                    _validate_dataset_schema(existing_src, context="source_passive_reuse", expected_seeds=SOURCE_SEEDS)
+                print(f"SCHEDULEURM_PROGRESS stage=collect_source status=reused_existing path={out_npz}", flush=True)
+                continue
             scens = resolve_source_scenarios(staged_scenarios_dir=args.staged_scenarios_dir, source_scenarios_dir=args.source_scenarios_dir, must_exist=True)
             ckpt_dir = d_dir / f"collect_source_ckpts_{ptag}"
             tasks = [{"scenario": s, "domain": SOURCE_SCENARIO_DOMAINS[s], "sumocfg": str(c), "seed": sd, "p_cv": args.p_cv, "out_npz": str(ckpt_dir / f"{s}_s{sd}.npz")} for s, c in scens.items() for sd in SOURCE_SEEDS]
-            out_npz = d_dir / "datasets" / f"source_passive_{ptag}.npz"
-            _run_collection_stage(stage=st, tasks=tasks, merge_groups={str(out_npz): [Path(t["out_npz"]) for t in tasks]}, result_dir=r_dir, workers=args.workers, enable_resume=args.enable_resume, manifest_meta={"p_cv": args.p_cv, "seeds": list(SOURCE_SEEDS)})
+            _run_collection_stage(stage=st, tasks=tasks, merge_groups={str(out_npz): [Path(t["out_npz"]) for t in tasks]}, result_dir=r_dir, workers=args.workers, enable_resume=args.enable_resume, manifest_meta={"p_cv": args.p_cv, "seeds": list(SOURCE_SEEDS)}, eval_split=args.eval_split)
         elif st == "collect_target_adapt":
             scens = resolve_target_scenarios(staged_scenarios_dir=args.staged_scenarios_dir, ext_targets_dir=args.ext_targets_dir, must_exist=True)
             a_seeds = resolve_adaptation_seeds(args.adapt_draw_index)
@@ -855,11 +1041,18 @@ def main(argv: Sequence[str] | None = None) -> None:
                     p_out = ckpt_dir / f"{s}_s{sd}.npz"
                     tasks.append({"scenario": s, "domain": fam, "sumocfg": str(c), "seed": sd, "p_cv": args.p_cv, "out_npz": str(p_out), "record_cons_gp": True})
                     groups.setdefault(out_npz, []).append(p_out)
-            _run_collection_stage(stage=st, tasks=tasks, merge_groups=groups, result_dir=r_dir, workers=args.workers, enable_resume=args.enable_resume, manifest_meta={"p_cv": args.p_cv, "adapt_draw_index": args.adapt_draw_index, "seeds": list(a_seeds)})
+            _run_collection_stage(stage=st, tasks=tasks, merge_groups=groups, result_dir=r_dir, workers=args.workers, enable_resume=args.enable_resume, manifest_meta={"p_cv": args.p_cv, "adapt_draw_index": args.adapt_draw_index, "seeds": list(a_seeds)}, eval_split=args.eval_split)
         elif st == "fit_models":
-            run_fit_models(data_dir=d_dir, result_dir=r_dir, p_cv=args.p_cv, adapt_draw_index=args.adapt_draw_index)
+            run_fit_models(data_dir=d_dir, result_dir=r_dir, p_cv=args.p_cv, adapt_draw_index=args.adapt_draw_index, eval_split=args.eval_split)
         elif st == "eval_closed_loop":
-            run_eval_closed_loop(data_dir=d_dir, result_dir=r_dir, staged_scenarios_dir=args.staged_scenarios_dir, ext_targets_dir=args.ext_targets_dir, eval_split=args.eval_split, p_cv=args.p_cv, workers=args.workers, control_law_json=args.control_law_json, enable_resume=args.enable_resume, adapt_draw_index=args.adapt_draw_index, expanded_virgin_count=args.expanded_virgin_count, frozen_rl_json=args.frozen_rl_json)
+            run_eval_closed_loop(
+                data_dir=d_dir, result_dir=r_dir, staged_scenarios_dir=args.staged_scenarios_dir,
+                ext_targets_dir=args.ext_targets_dir, eval_split=args.eval_split, p_cv=args.p_cv,
+                workers=args.workers, control_law_json=args.control_law_json, enable_resume=args.enable_resume,
+                adapt_draw_index=args.adapt_draw_index, expanded_virgin_count=args.expanded_virgin_count,
+                frozen_rl_json=args.frozen_rl_json, confirmation_mode=args.confirmation_mode,
+                policies=selected_policies,
+            )
 
 
 if __name__ == "__main__":

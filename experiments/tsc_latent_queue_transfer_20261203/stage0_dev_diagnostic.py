@@ -577,6 +577,10 @@ def run_stage0_cell_worker(task: dict[str, Any]) -> dict[str, Any]:
         out["anchor_acc"] = anchor_acc
         if down_occ_samples:
             occ_all = np.concatenate(down_occ_samples)
+            clipped_idx = np.clip(np.rint(occ_all * 10.0).astype(np.int64), 0, 1000)
+            hist_1001 = np.bincount(clipped_idx, minlength=1001).tolist()
+            out["down_occ_hist_1001"] = hist_1001
+            out["down_occ_max"] = round(float(np.max(occ_all)), 2)
             out["down_occ_quantiles"] = {
                 "p50": round(float(np.percentile(occ_all, 50)), 2),
                 "p90": round(float(np.percentile(occ_all, 90)), 2),
@@ -585,6 +589,26 @@ def run_stage0_cell_worker(task: dict[str, Any]) -> dict[str, Any]:
                 "max": round(float(np.max(occ_all)), 2),
             }
     return out
+
+
+def _pooled_quantiles_from_hist(hist: np.ndarray, pooled_max: float) -> dict[str, float]:
+    total = int(np.sum(hist))
+    if total <= 0:
+        return {"p50": 0.0, "p90": 0.0, "p95": 0.0, "p99": 0.0, "max": round(float(pooled_max), 2)}
+    cdf = np.cumsum(hist)
+
+    def _pct(q: float) -> float:
+        target = q * total
+        idx = int(np.searchsorted(cdf, target, side="left"))
+        return round(min(idx, 1000) / 10.0, 2)
+
+    return {
+        "p50": _pct(0.50),
+        "p90": _pct(0.90),
+        "p95": _pct(0.95),
+        "p99": _pct(0.99),
+        "max": round(float(pooled_max), 2),
+    }
 
 
 def summarize_stage0_results(
@@ -605,7 +629,9 @@ def summarize_stage0_results(
     all_phys: list[Mapping[str, Any]] = []
     all_anc: list[Mapping[str, Any]] = []
 
-    by_scen_q: dict[str, list[Mapping[str, float]]] = {}
+    by_scen_hist: dict[str, np.ndarray] = {}
+    by_scen_max: dict[str, float] = {}
+    part_a_seed_cells: list[dict[str, Any]] = []
     for r in part_a_rows:
         scen = str(r["scenario"])
         fam = str(r["family"])
@@ -615,15 +641,32 @@ def summarize_stage0_results(
         by_fam_anc.setdefault(fam, []).append(r["anchor_acc"])
         all_phys.append(r["phys_acc"])
         all_anc.append(r["anchor_acc"])
-        if "down_occ_quantiles" in r:
-            by_scen_q.setdefault(scen, []).append(r["down_occ_quantiles"])
+        if "down_occ_hist_1001" in r:
+            h_arr = np.asarray(r["down_occ_hist_1001"], dtype=np.int64)
+            if scen not in by_scen_hist:
+                by_scen_hist[scen] = h_arr.copy()
+            else:
+                by_scen_hist[scen] += h_arr
+        if "down_occ_max" in r:
+            by_scen_max[scen] = max(by_scen_max.get(scen, 0.0), float(r["down_occ_max"]))
+        elif "down_occ_quantiles" in r:
+            by_scen_max[scen] = max(by_scen_max.get(scen, 0.0), float(r["down_occ_quantiles"]["max"]))
+        cell_metrics = finalize_error_metrics(r["phys_acc"])["overall"]
+        part_a_seed_cells.append(
+            {
+                "scenario": scen,
+                "seed": int(r["seed"]),
+                "policy": str(r["policy"]),
+                "lane_epochs": int(cell_metrics["q_eff"]["count"]),
+                "q_eff_rmse": float(cell_metrics["q_eff"]["rmse"]),
+                "down_occ_rmse": float(cell_metrics["down_occ"]["rmse"]),
+                "down_occ_max": round(float(r.get("down_occ_max", r.get("down_occ_quantiles", {}).get("max", 0.0))), 2),
+            }
+        )
 
     by_scen_down_occ_quantiles = {
-        scen: {
-            k: round(float(np.mean([q[k] for q in qlist])), 2)
-            for k in ("p50", "p90", "p95", "p99", "max")
-        }
-        for scen, qlist in sorted(by_scen_q.items())
+        scen: _pooled_quantiles_from_hist(hist_arr, by_scen_max.get(scen, 0.0))
+        for scen, hist_arr in sorted(by_scen_hist.items())
     }
 
     part_a_summary = {
@@ -638,6 +681,7 @@ def summarize_stage0_results(
             for scen, accs in sorted(by_scen_phys.items())
         },
         "by_scenario_down_occ_quantiles": by_scen_down_occ_quantiles,
+        "seed_cells": sorted(part_a_seed_cells, key=lambda x: (str(x["scenario"]), int(x["seed"]))),
     }
 
     # Part B aggregation
@@ -926,7 +970,8 @@ def run_stage0_dev_diagnostic(
                     if (
                         not isinstance(phys_acc, dict)
                         or not all(sl in phys_acc for sl in ERROR_SLICES)
-                        or "down_occ_quantiles" not in row
+                        or "down_occ_hist_1001" not in row
+                        or "down_occ_max" not in row
                     ):
                         row = None
                 if row is not None:

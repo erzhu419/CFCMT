@@ -232,7 +232,7 @@ def fit_empirical_bayes_mechanism_adapter(
 
     r_target = y - anc
     best_lam = float(shrinkage_grid[0])
-    best_oof_mse = mse_before
+    best_fitted_oof_mse = float("inf")
 
     for lam in shrinkage_grid:
         oof_pred = np.empty(n, dtype=np.float64)
@@ -246,12 +246,20 @@ def fit_empirical_bayes_mechanism_adapter(
                 hi[va_mask],
             )
         oof_mse = float(np.mean((oof_pred - y) ** 2))
-        if oof_mse < best_oof_mse - 1e-12:
-            best_oof_mse = oof_mse
+        if oof_mse < best_fitted_oof_mse:
+            best_fitted_oof_mse = oof_mse
             best_lam = float(lam)
 
-    required_oof_mse = mse_before * (1.0 - max(float(min_rel_oof_improvement), 0.0))
-    if best_oof_mse > required_oof_mse + 1e-12:
+    rel_req = max(float(min_rel_oof_improvement), 0.0)
+    required_oof_mse = mse_before * (1.0 - rel_req)
+    # Require strict positive baseline MSE and genuine relative improvement
+    # (relative float tolerance only; never admit zero-gain adapters).
+    admitted = (
+        mse_before > 0.0
+        and best_fitted_oof_mse < mse_before
+        and best_fitted_oof_mse <= required_oof_mse * (1.0 + 1e-12)
+    )
+    if not admitted:
         return EmpiricalBayesMechanismAdapter(
             mechanism=mechanism,
             a=1.0,
@@ -259,7 +267,7 @@ def fit_empirical_bayes_mechanism_adapter(
             shrinkage_lambda=float(shrinkage_grid[0]),
             oof_mse_before=mse_before,
             oof_mse_after=mse_before,
-            oof_mse_best_candidate=best_oof_mse,
+            oof_mse_best_candidate=best_fitted_oof_mse,
             gate_positive_bias_to_active_red=gate_positive_bias_to_active_red,
         )
 
@@ -273,8 +281,8 @@ def fit_empirical_bayes_mechanism_adapter(
         b=b_full,
         shrinkage_lambda=best_lam,
         oof_mse_before=mse_before,
-        oof_mse_after=best_oof_mse,
-        oof_mse_best_candidate=best_oof_mse,
+        oof_mse_after=best_fitted_oof_mse,
+        oof_mse_best_candidate=best_fitted_oof_mse,
         gate_positive_bias_to_active_red=gate_positive_bias_to_active_red,
     )
 

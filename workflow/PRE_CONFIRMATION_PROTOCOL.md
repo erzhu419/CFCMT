@@ -22,7 +22,7 @@
 
 ## 2. Frozen Held-Out Seed Cohorts & Simulator Parity Contract
 
-1. **Exact Simulator Engine Pin**: All main confirmation cells run under `libsumo` **`SUMO 1.22.0`** (`CFCMT_REQUIRE_LIBSUMO_VERSION=1.22.0`, fail-closed) across `jtl110gpu2` and `jtl311linux`, guaranteeing exact engine parity with the frozen Phase-3 `MPLight-CV (ep16)` archive (`experiments/tsc_partial_cv_pilot_20261118/phase3_rl_baselines_repaired_result.json`).
+1. **Exact Simulator Engine Pin**: All main confirmation cells run under `libsumo` **`SUMO 1.22.0`** (`CFCMT_EXPECTED_SUMO_VERSION=1.22.0`, with `CFCMT_REQUIRE_LIBSUMO_VERSION=1.22.0` honored identically as an alias; fail-closed on mismatch even when resuming cached checkpoints) across `jtl110gpu2` and `jtl311linux`, guaranteeing exact engine parity with the frozen Phase-3 `MPLight-CV (ep16)` archive (`experiments/tsc_partial_cv_pilot_20261118/phase3_rl_baselines_repaired_result.json`).
 2. **Pre-Registered 20-Seed Main Confirmation Matrix (`n = 20` independent seeds per panel, fixed upfront — zero adaptive peeking)**:
    - **Panel 1 (`LA` + `Jinan` 3 demand regimes)**: `920101–920120` (`20` independent seeds).
    - **Panel 2 (`Salt Lake City` `400S` + `State St`)**: `930101–930120` (`20` independent seeds).
@@ -40,9 +40,12 @@
 - **Key Secondary Endpoint**: Equal-weight 3-city system vehicle-hours (`veh-h`).
 - **Safety Endpoints (reported separately)**: Completion ratio, collision incidents, starting teleports, zero-collapse count.
 - **Inference Method**: Paired two-panel block sign-flip permutation test (`100,000` Monte Carlo flips for `20+20=40` seeds; exact `2^20` for `10+10` sub-cohorts) + `10,000`-draw paired seed-level block bootstrap 95% CIs (`rng_seed = 20261119`), with step-down Holm-Bonferroni correction within each pre-specified family:
-  - **Family 1 (Primary 20-Seed Confirmatory)**: `cfcmt_lq_b0_mp` vs `{cons_gp, maxred_cons_gp, cons_mp, cons_sagp, dense_h2o_lq_b0_mp, deconf_dense_h2o_lq_b0_mp, target_only_lq_fs30m_mp, source_placebo_lq_b0_mp}`.
-  - **Family 2 (10-Seed Frozen RL Benchmark)**: `cfcmt_lq_b0_mp` and `cfcmt_lq_fs60m_sagp` vs `mplight_cv_ep16` on exact 60/60 benchmark cells.
-  - **Family 3 (City-Specific LA Precision on 20 Seeds)**: Paired superiority vs `cons_gp` (`< 0`) and practical non-inferiority margin (`<= +5.0 s`) vs law-matched `cons_mp` / `cons_sagp` / `source_placebo`.
+  - **Family 1 (Primary 20-Seed Confirmatory, 8 comparisons)**: `cfcmt_lq_b0_mp` vs `{cons_gp, maxred_cons_gp, cons_mp, cons_sagp, dense_h2o_lq_b0_mp, deconf_dense_h2o_lq_b0_mp, target_only_lq_fs30m_mp, source_placebo_lq_b0_mp}` on the full 20-seed 3-city matrix (strictly excluding 10-seed `mplight_cv_ep16`).
+  - **Family 2 (10-Seed Frozen RL Benchmark, 2 comparisons)**: `cfcmt_lq_b0_mp` vs `mplight_cv_ep16` and `cfcmt_lq_fs60m_sagp` vs `mplight_cv_ep16` on exact 60/60 legacy benchmark cells (`920101–920110` / `930101–930110`).
+  - **Family 3 (City-Specific LA Precision on 20 Seeds, 6 explicit pairs)**:
+    - Superiority (`< 0`, two-sided Holm-adjusted across Family 3): `cfcmt_lq_b0_mp` vs `cons_gp`, `cfcmt_lq_b0_mp` vs `cons_mp`, `cfcmt_lq_b0_mp` vs `deconf_dense_h2o_lq_b0_mp`, and `cfcmt_lq_b0_mp` vs `source_placebo_lq_b0_mp`.
+    - Practical non-inferiority (`upper 95% CI <= +5.0 s`): `cfcmt_lq_b0_mp` vs `cons_sagp` and `cfcmt_lq_fs60m_sagp` vs `cons_sagp` (plus `cfcmt_lq_b0_mp` vs `cons_mp` / `source_placebo_lq_b0_mp`).
+  - **Sub-Cohort Replication Audit**: Separately reports Sub-cohort A (`...101–...110`, 10-seed legacy benchmark pairing) and Sub-cohort B (`...111–...120`, 10-seed strictly globally-untouched replication check) with full city tables and Family 1 paired audits.
 
 ---
 
@@ -62,4 +65,6 @@
 - **Mechanism Terminology**: Described as *causal-factored, physics-anchored latent-state transfer* (not claiming nonparametric causal identification of every learned residual head).
 - **Analytical Control & Stability**: Proved as *Lipschitz action-margin preservation and practical Lyapunov drift bounded by estimation error $\epsilon_t$* — never claiming unconditional Max-Pressure stability independent of estimation error.
 - **5% OOF Admission Gate**: Described as an *empirical-Bayes deployment safeguard* preventing marginal-noise departures from the zero-shot prior — not a distribution-free generalization guarantee.
+- **Two-Seed Moving OOF Projection Proxy**: During few-shot adaptation (`adapt_few_shot`), `M1b` (`moving`) OOF cross-validation uses an outer capacity upper bound projected from the held-out `M1a` (`halted`) prediction before final joint capacity clipping at deployment. This keeps held-out halted labels isolated from moving OOF selection, and is transparently documented as a decoupled OOF proxy rather than a nested joint-OOF bound.
+- **Non-Incoming Downstream Exit-Conversion Proxy**: In Varaiya Max-Pressure (`MP`) and `SAGP`, outgoing lanes that are not controlled incoming approaches of a downstream intersection (network sinks and split-edge intermediate links) are converted from estimated vehicle count via `0.35 * est_veh` (`moving` demand proxy) consistently across `Oracle`, `Cons`, and learned controllers to avoid breaking OpenStreetMap split-edge corridors.
 - **Server-Data-Only Hygiene**: All `.npz`/`.pkl`/checkpoint files remain strictly on remote server `data_*` directories; local repository stores only compact JSON/MD receipts (`< 2 MiB` for 20-seed confirmation).

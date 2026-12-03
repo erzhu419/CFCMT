@@ -5,7 +5,6 @@ MODE=${1:-inner}
 STAGE=${2:-all_pilot}
 WORK_BASE="${HOME}/scheduleurm_work"
 DATA_DIR=${3:-${WORK_BASE}/CFCMT_route_a_latent_queue_20261203/data}
-RESULT_DIR=${4:-${WORK_BASE}/CFCMT_route_a_latent_queue_20261203/results}
 WORKERS=${5:-12}
 EVAL_SPLIT=${6:-dev}
 P_CV=${7:-0.10}
@@ -13,11 +12,15 @@ CONTROL_LAW_JSON=${8:-}
 ADAPT_DRAW_INDEX=${ADAPT_DRAW_INDEX:--1}
 EXPANDED_VIRGIN_COUNT=${EXPANDED_VIRGIN_COUNT:-0}
 FROZEN_RL_JSON=${FROZEN_RL_JSON:-}
+CONFIRMATION_MODE=${CONFIRMATION_MODE:-none}
+POLICIES=${POLICIES:-}
+PCV_TAG=$(awk -v p="$P_CV" 'BEGIN { printf "p%d", int(p*100 + 0.5) }')
+RESULT_DIR=${4:-${WORK_BASE}/CFCMT_route_a_latent_queue_20261203/results/${EVAL_SPLIT}_${PCV_TAG}_d${ADAPT_DRAW_INDEX}}
 
 mkdir -p "$DATA_DIR/logs" "$RESULT_DIR"
 
 if [[ "$MODE" == "daemon_wait" ]]; then
-    LOG="$DATA_DIR/logs/route_a_${STAGE}_${EVAL_SPLIT}.log"
+    LOG="$DATA_DIR/logs/route_a_${STAGE}_${EVAL_SPLIT}_${PCV_TAG}_d${ADAPT_DRAW_INDEX}.log"
     rm -f "$LOG"
     nohup bash "$0" inner "$STAGE" "$DATA_DIR" "$RESULT_DIR" "$WORKERS" "$EVAL_SPLIT" "$P_CV" "$CONTROL_LAW_JSON" > "$LOG" 2>&1 < /dev/null &
     PID=$!
@@ -105,6 +108,12 @@ if [[ -n "$CONTROL_LAW_JSON" ]]; then
 fi
 if [[ -n "$FROZEN_RL_JSON" ]]; then
     EXTRA_ARGS+=(--frozen-rl-json "$FROZEN_RL_JSON")
+fi
+if [[ -n "$CONFIRMATION_MODE" && "$CONFIRMATION_MODE" != "none" ]]; then
+    EXTRA_ARGS+=(--confirmation-mode "$CONFIRMATION_MODE")
+fi
+if [[ -n "$POLICIES" ]]; then
+    EXTRA_ARGS+=(--policies "$POLICIES")
 fi
 
 exec "$PY" -m experiments.tsc_latent_queue_transfer_20261203.route_a_pipeline \

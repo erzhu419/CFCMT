@@ -37,7 +37,14 @@ def load_libsumo() -> Any:
         if module is None:  # pragma: no cover - defensive guard for custom import hooks
             raise original_error
 
-    expected = os.environ.get("CFCMT_EXPECTED_SUMO_VERSION", "").strip()
+    expected_primary = os.environ.get("CFCMT_EXPECTED_SUMO_VERSION", "").strip()
+    expected_alias = os.environ.get("CFCMT_REQUIRE_LIBSUMO_VERSION", "").strip()
+    if expected_primary and expected_alias and expected_primary != expected_alias:
+        raise RuntimeError(
+            f"Conflicting SUMO version env pins: CFCMT_EXPECTED_SUMO_VERSION={expected_primary!r} "
+            f"!= CFCMT_REQUIRE_LIBSUMO_VERSION={expected_alias!r}"
+        )
+    expected = expected_primary or expected_alias
     if expected:
         actual = libsumo_version(module)
         if actual != expected:
