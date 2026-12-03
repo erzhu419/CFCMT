@@ -921,8 +921,17 @@ def run_stage0_dev_diagnostic(
             if isinstance(row, dict) and all(
                 row.get(key) == t[key] for key in checkpoint_fields
             ):
-                completed_rows.append(row)
-                continue
+                if t["part"] == "part_a":
+                    phys_acc = row.get("phys_acc")
+                    if (
+                        not isinstance(phys_acc, dict)
+                        or not all(sl in phys_acc for sl in ERROR_SLICES)
+                        or "down_occ_quantiles" not in row
+                    ):
+                        row = None
+                if row is not None:
+                    completed_rows.append(row)
+                    continue
         pending_tasks.append((ckpt_file, t))
 
     total_cells = len(tasks)
