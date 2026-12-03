@@ -118,7 +118,7 @@ UNIVERSAL_LAW_SPECS: dict[str, AnalyticalPressureConfig] = {
         down_occ_weight=0.02,
         spillback_threshold=35.0,
         spillback_gamma=0.85,
-        down_queue_weight=0.25,
+        down_queue_weight=0.75,
         switch_hysteresis=0.0,
         use_maxred=False,
     ),
@@ -315,10 +315,12 @@ def _compute_partial_cv_down_q(
             elif out_lane in obs_map:
                 o = obs_map[out_lane]
                 if lane_down_occ is not None and lane in lane_down_occ:
-                    # Convert predicted downstream occupancy (%) to effective downstream vehicle load
+                    # Convert predicted downstream occupancy (%) on non-incoming
+                    # exits/connectors to effective moving-demand scale (`0.35 * v`),
+                    # matching Oracle-GP/MP's moving-vehicle weight.
                     occ_pct = min(100.0, max(0.0, float(lane_down_occ[lane])))
                     est_veh = (occ_pct / 100.0) * (max(float(o.lane_length_m), 5.0) / 5.0)
-                    vals.append(est_veh)
+                    vals.append(0.35 * est_veh)
                 else:
                     vals.append(
                         max(o.shockwave_queue_est, o.conservation_queue_est)

@@ -17,10 +17,20 @@ import numpy as np
 JAM_SPACING_M: float = 7.5
 VEH_EFFECTIVE_LENGTH_M: float = 5.0
 
-HALTED_FEATURE_NAMES: tuple[str, ...] = (
+# Static road-geometry covariates that identify source cities (`Hangzhou=700m`,
+# `SaltLake=200m`, `LA/Atlanta~50-115m`). Excluded from CFCMT-LQ causal mechanism
+# heads (where geometry enters strictly via physics anchors, sandwich capacity
+# bounds, and dimensionless ratios), while retained in `DENSE_FEATURE_NAMES` for
+# the capacity-matched non-causal `Dense-H2O-LQ` baseline.
+STATIC_GEOMETRY_FEATURE_NAMES: tuple[str, ...] = (
     "lane_length_m",
     "speed_limit_mps",
     "lane_cap",
+    "freeflow_tt",
+    "down_lane_length",
+)
+
+HALTED_FEATURE_NAMES: tuple[str, ...] = (
     "cv_halted_count",
     "cv_halted_inv_p",
     "cv_slow_inv_p",
@@ -28,6 +38,7 @@ HALTED_FEATURE_NAMES: tuple[str, ...] = (
     "shockwave_queue_est",
     "conservation_queue_est",
     "anchor_halted",
+    "anchor_halted_cap_ratio",
     "red_elapsed_sec",
     "green_elapsed_sec",
     "is_green_now",
@@ -46,17 +57,11 @@ HALTED_FEATURE_NAMES: tuple[str, ...] = (
     "has_cv_flag",
     "has_halted_cv_flag",
     "down_cons_q_ratio",
-    "freeflow_tt",
-    "expected_ff_moving",
     "cv_occ_inv_p",
     "down_cv_halted_inv_p",
 )
 
 MOVING_FEATURE_NAMES: tuple[str, ...] = (
-    "lane_length_m",
-    "speed_limit_mps",
-    "freeflow_tt",
-    "lane_cap",
     "cv_moving_count",
     "cv_moving_inv_p",
     "cv_slow_only_inv_p",
@@ -88,7 +93,6 @@ DOWN_OCC_FEATURE_NAMES: tuple[str, ...] = (
     "down_green_elapsed",
     "down_sec_since_cv",
     "down_ema_rate_300s",
-    "down_lane_length",
     "down_nb_mean_cons_q",
     "p_cv",
     "has_down_lanes",
@@ -96,7 +100,10 @@ DOWN_OCC_FEATURE_NAMES: tuple[str, ...] = (
 
 DENSE_FEATURE_NAMES: tuple[str, ...] = tuple(
     dict.fromkeys(
-        HALTED_FEATURE_NAMES + MOVING_FEATURE_NAMES + DOWN_OCC_FEATURE_NAMES
+        HALTED_FEATURE_NAMES
+        + MOVING_FEATURE_NAMES
+        + DOWN_OCC_FEATURE_NAMES
+        + STATIC_GEOMETRY_FEATURE_NAMES
     )
 )
 
@@ -467,6 +474,9 @@ def extract_lane_mechanism_features(
             "shockwave_queue_est": sw_q,
             "conservation_queue_est": cons_q,
             "anchor_halted": raw_anchor_halted,
+            "anchor_halted_cap_ratio": float(
+                np.clip(raw_anchor_halted / max(lane_cap, 1e-6), 0.0, 2.0)
+            ),
             "red_elapsed_sec": red_elapsed,
             "green_elapsed_sec": green_elapsed,
             "is_green_now": is_green,

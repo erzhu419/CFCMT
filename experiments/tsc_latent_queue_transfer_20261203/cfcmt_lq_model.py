@@ -19,6 +19,8 @@ import numpy as np
 from sklearn.ensemble import HistGradientBoostingRegressor
 
 from experiments.tsc_latent_queue_transfer_20261203.lane_features import (
+    DENSE_FEATURE_NAMES,
+    HALTED_FEATURE_NAMES,
     JAM_SPACING_M,
     LaneFeatureBundle,
     reconstruct_effective_lane_demand,
@@ -65,7 +67,13 @@ class LaneStatePrediction:
 
 @dataclass(frozen=True)
 class EmpiricalBayesMechanismAdapter:
-    """Ridge-shrunk affine residual adapter `delta_cal = a * delta_src + b` around `(1, 0)`."""
+    """Ridge-shrunk affine residual adapter `delta_cal = a * delta_src + b` around `(1, 0)`.
+
+    When `gate_positive_bias_to_active_red` is True (used for `halted` adaptation),
+    any positive additive offset `b > 0` is applied strictly to red or CV-halted
+    lanes (`active_red_mask`), preventing few-shot calibration from injecting a
+    constant positive green-phase lock-in floor on drained green approaches.
+    """
 
     mechanism: str
     a: float = 1.0
@@ -73,11 +81,26 @@ class EmpiricalBayesMechanismAdapter:
     shrinkage_lambda: float = 1e6
     oof_mse_before: float = 0.0
     oof_mse_after: float = 0.0
+    gate_positive_bias_to_active_red: bool = False
 
-    def transform(self, delta_src: np.ndarray) -> np.ndarray:
-        return self.a * np.asarray(delta_src, dtype=np.float64) + self.b
+    def transform(
+        self,
+        delta_src: np.ndarray,
+        *,
+        active_red_mask: np.ndarray | None = None,
+    ) -> np.ndarray:
+        d = np.asarray(delta_src, dtype=np.float64)
+        if (
+            self.gate_positive_bias_to_active_red
+            and active_red_mask is not None
+            and self.b > 0.0
+        ):
+            mask = np.asarray(active_red_mask, dtype=bool).ravel()
+            b_eff = np.where(mask, float(self.b), 0.0)
+            return self.a * d + b_eff
+        return self.a * d + self.b
 
-    def to_dict(self) -> dict[str, float | str]:
+    def to_dict(self) -> dict[str, float | str | bool]:
         return {
             "mechanism": self.mechanism,
             "a": float(self.a),
@@ -88,6 +111,9 @@ class EmpiricalBayesMechanismAdapter:
             "lambda_m": float(self.shrinkage_lambda),
             "oof_mse_before": float(self.oof_mse_before),
             "oof_mse_after": float(self.oof_mse_after),
+            "gate_positive_bias_to_active_red": bool(
+                self.gate_positive_bias_to_active_red
+            ),
         }
 
 
@@ -160,6 +186,7 @@ def fit_empirical_bayes_mechanism_adapter(
     group_ids: Sequence[Any] | np.ndarray | None = None,
     shrinkage_grid: Sequence[float] = DEFAULT_SHRINKAGE_GRID,
     refit_upper_bound: np.ndarray | None = None,
+    gate_positive_bias_to_active_red: bool = False,
 ) -> EmpiricalBayesMechanismAdapter:
     """Select shrinkage `lambda` via 2-fold OOF sandwiched MSE and refit on full target sample."""
     d = np.asarray(delta_src, dtype=np.float64).ravel()
@@ -170,7 +197,10 @@ def fit_empirical_bayes_mechanism_adapter(
 
     n = d.size
     if n == 0:
-        return EmpiricalBayesMechanismAdapter(mechanism=mechanism)
+        return EmpiricalBayesMechanismAdapter(
+            mechanism=mechanism,
+            gate_positive_bias_to_active_red=gate_positive_bias_to_active_red,
+        )
 
     pred_zero = np.clip(anc + d, lo, hi)
     mse_before = float(np.mean((pred_zero - y) ** 2))
@@ -184,6 +214,7 @@ def fit_empirical_bayes_mechanism_adapter(
             shrinkage_lambda=float(shrinkage_grid[0]),
             oof_mse_before=mse_before,
             oof_mse_after=mse_before,
+            gate_positive_bias_to_active_red=gate_positive_bias_to_active_red,
         )
 
     r_target = y - anc
@@ -214,6 +245,7 @@ def fit_empirical_bayes_mechanism_adapter(
             shrinkage_lambda=float(shrinkage_grid[0]),
             oof_mse_before=mse_before,
             oof_mse_after=mse_before,
+            gate_positive_bias_to_active_red=gate_positive_bias_to_active_red,
         )
 
     if refit_upper_bound is not None:
@@ -227,6 +259,7 @@ def fit_empirical_bayes_mechanism_adapter(
         shrinkage_lambda=best_lam,
         oof_mse_before=mse_before,
         oof_mse_after=best_oof_mse,
+        gate_positive_bias_to_active_red=gate_positive_bias_to_active_red,
     )
 
 
@@ -365,6 +398,7 @@ class FactoredLatentQueueEstimator:
     """CFCMT-LQ: Causal-factored residual mechanism estimator + sandwich projection."""
 
     _feature_names = ("X_halted", "X_moving", "X_down_occ")
+    _halted_feature_schema: tuple[str, ...] = HALTED_FEATURE_NAMES
 
     def __init__(
         self,
@@ -386,6 +420,16 @@ class FactoredLatentQueueEstimator:
         self.models_: dict[str, HistGradientBoostingRegressor] = {}
         self.adapters_: dict[str, EmpiricalBayesMechanismAdapter] = {}
         self.is_fitted_: bool = False
+
+    def _active_red_mask_from_halted_matrix(self, X_halted_mat: np.ndarray) -> np.ndarray:
+        """Identify red or CV-halted rows (`is_green_now < 0.5` or `cv_halted_count > 0`)."""
+        n_rows = int(X_halted_mat.shape[0])
+        if n_rows == 0:
+            return np.zeros(0, dtype=bool)
+        schema = self._halted_feature_schema
+        idx_green = schema.index("is_green_now")
+        idx_cv_h = schema.index("cv_halted_count")
+        return (X_halted_mat[:, idx_green] < 0.5) | (X_halted_mat[:, idx_cv_h] > 0.0)
 
     def _fit_from_unpacked(
         self,
@@ -465,12 +509,17 @@ class FactoredLatentQueueEstimator:
         }
 
     def predict(self, bundle: LaneFeatureBundle) -> LaneStatePrediction:
+        X_h_mat = getattr(bundle, self._feature_names[0])
         raw_res = self._predict_raw_source_residuals(
             *(getattr(bundle, name) for name in self._feature_names)
         )
+        active_red = self._active_red_mask_from_halted_matrix(X_h_mat)
         cal_res = {
             m: (
-                self.adapters_[m].transform(raw_res[m])
+                self.adapters_[m].transform(
+                    raw_res[m],
+                    active_red_mask=active_red if m == "halted" else None,
+                )
                 if m in self.adapters_
                 else raw_res[m]
             )
@@ -540,47 +589,71 @@ class FactoredLatentQueueEstimator:
         anchor_halted = data["anchor_halted"]
         y_halted = data["y_halted"]
         delta_halted = raw_res["halted"]
+        active_red = self._active_red_mask_from_halted_matrix(data[self._feature_names[0]])
+        use_red_gate = bool(
+            int(np.sum(active_red)) >= 20
+            and (groups is None or len(set(groups[active_red].tolist())) >= 2)
+        )
 
         # Tune and fit each halted adapter using only that moving fold's training rows.
+        # Under Red-Gated adaptation, fit halted (a, b) strictly on red/CV-halted rows
+        # and gate positive b > 0 off drained green rows so green phases never lock in.
         oof_halted_pred = np.clip(anchor_halted + delta_halted, lb_halted, ub_halted_eff)
         for train, val in folds:
-            train_groups = groups[train] if groups is not None else None
+            train_h = (train & active_red) if use_red_gate else train
+            if not np.any(train_h):
+                train_h = train
+            train_groups = groups[train_h] if groups is not None else None
             if train_groups is not None and len(set(train_groups.tolist())) == 1:
                 # A single training seed cannot support inner seed CV.
                 a, b = _solve_ridge_affine_around_identity(
-                    delta_halted[train],
-                    y_halted[train] - anchor_halted[train],
+                    delta_halted[train_h],
+                    y_halted[train_h] - anchor_halted[train_h],
                     self.shrinkage_grid[0],
                 )
-                delta_val = a * delta_halted[val] + b
+                fold_adapter = EmpiricalBayesMechanismAdapter(
+                    mechanism="halted",
+                    a=a,
+                    b=b,
+                    shrinkage_lambda=float(self.shrinkage_grid[0]),
+                    gate_positive_bias_to_active_red=use_red_gate,
+                )
             else:
                 fold_adapter = fit_empirical_bayes_mechanism_adapter(
                     mechanism="halted",
-                    delta_src=delta_halted[train],
-                    anchor=anchor_halted[train],
-                    y_true=y_halted[train],
-                    lb=lb_halted[train],
-                    ub=ub_halted_eff[train],
+                    delta_src=delta_halted[train_h],
+                    anchor=anchor_halted[train_h],
+                    y_true=y_halted[train_h],
+                    lb=lb_halted[train_h],
+                    ub=ub_halted_eff[train_h],
                     group_ids=train_groups,
                     shrinkage_grid=self.shrinkage_grid,
+                    gate_positive_bias_to_active_red=use_red_gate,
                 )
-                delta_val = fold_adapter.transform(delta_halted[val])
+            delta_val = fold_adapter.transform(
+                delta_halted[val], active_red_mask=active_red[val]
+            )
             oof_halted_pred[val] = np.clip(
                 anchor_halted[val] + delta_val, lb_halted[val], ub_halted_eff[val]
             )
 
+        fit_h_mask = active_red if use_red_gate else np.ones(data["n_rows"], dtype=bool)
         adapter_h = fit_empirical_bayes_mechanism_adapter(
             mechanism="halted",
-            delta_src=delta_halted,
-            anchor=anchor_halted,
-            y_true=y_halted,
-            lb=lb_halted,
-            ub=ub_halted_eff,
-            group_ids=groups,
+            delta_src=delta_halted[fit_h_mask],
+            anchor=anchor_halted[fit_h_mask],
+            y_true=y_halted[fit_h_mask],
+            lb=lb_halted[fit_h_mask],
+            ub=ub_halted_eff[fit_h_mask],
+            group_ids=groups[fit_h_mask] if groups is not None else None,
             shrinkage_grid=self.shrinkage_grid,
+            gate_positive_bias_to_active_red=use_red_gate,
         )
         n_halted_cal = np.clip(
-            anchor_halted + adapter_h.transform(delta_halted), lb_halted, ub_halted_eff
+            anchor_halted
+            + adapter_h.transform(delta_halted, active_red_mask=active_red),
+            lb_halted,
+            ub_halted_eff,
         )
 
         adapter_m = fit_empirical_bayes_mechanism_adapter(
@@ -625,6 +698,7 @@ class DenseH2OLatentQueueEstimator(FactoredLatentQueueEstimator):
     """Capacity-matched Dense-H2O-LQ with the full feature matrix at each head."""
 
     _feature_names = ("X_dense",) * len(MECHANISM_KEYS)
+    _halted_feature_schema: tuple[str, ...] = DENSE_FEATURE_NAMES
 
 
 class TargetOnlyLatentQueueEstimator(FactoredLatentQueueEstimator):

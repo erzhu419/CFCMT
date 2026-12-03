@@ -26,6 +26,7 @@ from experiments.tsc_partial_cv_pilot_20261118.phase0_sensor_gap import (
 import experiments.tsc_latent_queue_transfer_20261203.lane_features as lane_features_mod
 from experiments.tsc_latent_queue_transfer_20261203.lane_features import (
     MECHANISM_FEATURE_NAMES,
+    STATIC_GEOMETRY_FEATURE_NAMES,
     LaneFeatureBundle,
     extract_lane_mechanism_features,
     reconstruct_effective_lane_demand,
@@ -270,12 +271,13 @@ def test_lane_feature_bundle_shapes_bounds_and_dense_alignment() -> None:
     assert bundle.X_down_occ.shape == (n_lanes, len(MECHANISM_FEATURE_NAMES["down_occ"]))
     assert bundle.X_dense.shape == (n_lanes, len(MECHANISM_FEATURE_NAMES["dense"]))
 
-    # Verify `dense` is exact deduplicated union of the 3 mechanism parent sets
+    # Verify `dense` is exact deduplicated union of the 3 mechanism parent sets + static geometry
     expected_dense = tuple(
         dict.fromkeys(
             MECHANISM_FEATURE_NAMES["halted"]
             + MECHANISM_FEATURE_NAMES["moving"]
             + MECHANISM_FEATURE_NAMES["down_occ"]
+            + STATIC_GEOMETRY_FEATURE_NAMES
         )
     )
     assert MECHANISM_FEATURE_NAMES["dense"] == expected_dense
@@ -884,3 +886,60 @@ def test_spillback_gp_and_max_pressure_and_hysteresis_laws() -> None:
             lane_down_occ=lane_down_occ,
             config=AnalyticalPressureConfig(law="invalid_law"),
         )
+
+
+def test_causal_deconfounding_excludes_static_geometry_from_mechanism_heads() -> None:
+    """Static city-identifying geometry must stay out of causal heads but remain in Dense-H2O."""
+    banned_static = set(STATIC_GEOMETRY_FEATURE_NAMES)
+    for mech in ("halted", "moving", "down_occ"):
+        overlap = banned_static.intersection(MECHANISM_FEATURE_NAMES[mech])
+        assert not overlap, f"{mech} leaked static city-fingerprint features: {overlap}"
+    assert "expected_ff_moving" not in MECHANISM_FEATURE_NAMES["halted"]
+    assert "anchor_halted_cap_ratio" in MECHANISM_FEATURE_NAMES["halted"]
+    assert banned_static.issubset(set(MECHANISM_FEATURE_NAMES["dense"]))
+
+
+def test_red_gated_adaptation_never_injects_positive_green_floor() -> None:
+    """Positive few-shot halted bias `b > 0` must apply only on red/CV-halted lanes, never drained green."""
+    rng = np.random.default_rng(777)
+    src_ds = _make_synthetic_dataset(rng, 400, scale_shift=1.0, bias_shift=0.0)
+    tgt_ds = _make_synthetic_dataset(rng, 240, scale_shift=1.0, bias_shift=2.5, seeds=(5057, 6067))
+
+    idx_green = MECHANISM_FEATURE_NAMES["halted"].index("is_green_now")
+    idx_cv_h = MECHANISM_FEATURE_NAMES["halted"].index("cv_halted_count")
+    # Half drained green (`is_green=1, cv_halted=0, y_halted=0`), half active red (`is_green=0`)
+    tgt_ds["X_halted"][:120, idx_green] = 1.0
+    tgt_ds["X_halted"][:120, idx_cv_h] = 0.0
+    tgt_ds["anchor_halted"][:120] = 0.0
+    tgt_ds["lb_halted"][:120] = 0.0
+    tgt_ds["y_halted"][:120] = 0.0
+
+    tgt_ds["X_halted"][120:, idx_green] = 0.0
+    tgt_ds["X_halted"][120:, idx_cv_h] = 0.0
+
+    est = FactoredLatentQueueEstimator(max_iter=20).fit(src_ds, random_state=42)
+    audit = est.adapt_few_shot(tgt_ds, group_ids=tgt_ds["seed_ids"])
+    assert audit["halted"]["gate_positive_bias_to_active_red"] is True
+    assert est.adapters_["halted"].b > 0.5
+
+    # Construct a drained green probe with zero raw residual: adapted prediction must stay at 0 (no +b floor)
+    green_probe = _dataset_to_bundle({k: v[:4].copy() for k, v in tgt_ds.items() if not isinstance(v[0], (str, np.str_))})
+    green_probe.X_halted[:, idx_green] = 1.0
+    green_probe.X_halted[:, idx_cv_h] = 0.0
+    green_probe.anchors["halted"][:] = 0.0
+    green_probe.lower_bounds["halted"][:] = 0.0
+
+    red_probe = _dataset_to_bundle({k: v[120:124].copy() for k, v in tgt_ds.items() if not isinstance(v[0], (str, np.str_))})
+    red_probe.X_halted[:, idx_green] = 0.0
+    red_probe.X_halted[:, idx_cv_h] = 0.0
+    red_probe.anchors["halted"][:] = 0.0
+    red_probe.lower_bounds["halted"][:] = 0.0
+
+    # Zero out raw HGB output via monkeypatch-free direct transform check on adapter
+    d_zero = np.zeros(4, dtype=np.float64)
+    g_mask = est._active_red_mask_from_halted_matrix(green_probe.X_halted)
+    r_mask = est._active_red_mask_from_halted_matrix(red_probe.X_halted)
+    assert not np.any(g_mask)
+    assert np.all(r_mask)
+    np.testing.assert_allclose(est.adapters_["halted"].transform(d_zero, active_red_mask=g_mask), 0.0, atol=1e-12)
+    np.testing.assert_allclose(est.adapters_["halted"].transform(d_zero, active_red_mask=r_mask), est.adapters_["halted"].b, atol=1e-12)

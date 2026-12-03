@@ -89,9 +89,13 @@ CLOSED_LOOP_POLICIES: tuple[str, ...] = (
     "cfcmt_lq_fs30m_gp",
     "cfcmt_lq_fs30m_mp",
     "cfcmt_lq_fs30m_sagp",
+    "cfcmt_lq_fs60m_mp",
     "cfcmt_lq_fs60m_sagp",
+    "dense_h2o_lq_b0_mp",
     "dense_h2o_lq_b0_sagp",
+    "target_only_lq_fs30m_mp",
     "target_only_lq_fs30m_sagp",
+    "source_placebo_lq_b0_mp",
     "source_placebo_lq_b0_sagp",
 )
 FEW_SHOT_BUDGETS_MIN: tuple[int, ...] = (15, 30, 60)
@@ -494,10 +498,10 @@ def _policy_spec(policy: str, family: str, models_dir: Path, sagp_cfg: Analytica
     mapping = {
         "cfcmt_lq_b0_gp": "cfcmt_lq_b0.pkl", "cfcmt_lq_b0_mp": "cfcmt_lq_b0.pkl", "cfcmt_lq_b0_sagp": "cfcmt_lq_b0.pkl",
         "cfcmt_lq_fs30m_gp": f"cfcmt_lq_fs30m_{family}.pkl", "cfcmt_lq_fs30m_mp": f"cfcmt_lq_fs30m_{family}.pkl", "cfcmt_lq_fs30m_sagp": f"cfcmt_lq_fs30m_{family}.pkl",
-        "cfcmt_lq_fs60m_sagp": f"cfcmt_lq_fs60m_{family}.pkl",
-        "dense_h2o_lq_b0_sagp": "dense_h2o_lq_b0.pkl",
-        "target_only_lq_fs30m_sagp": f"target_only_lq_fs30m_{family}.pkl",
-        "source_placebo_lq_b0_sagp": "source_placebo_lq_b0.pkl",
+        "cfcmt_lq_fs60m_mp": f"cfcmt_lq_fs60m_{family}.pkl", "cfcmt_lq_fs60m_sagp": f"cfcmt_lq_fs60m_{family}.pkl",
+        "dense_h2o_lq_b0_mp": "dense_h2o_lq_b0.pkl", "dense_h2o_lq_b0_sagp": "dense_h2o_lq_b0.pkl",
+        "target_only_lq_fs30m_mp": f"target_only_lq_fs30m_{family}.pkl", "target_only_lq_fs30m_sagp": f"target_only_lq_fs30m_{family}.pkl",
+        "source_placebo_lq_b0_mp": "source_placebo_lq_b0.pkl", "source_placebo_lq_b0_sagp": "source_placebo_lq_b0.pkl",
     }
     mp = models_dir / mapping[policy] if policy in mapping else None
     return cfg, mp
@@ -628,11 +632,23 @@ def run_eval_closed_loop(
 
     completed.extend(frozen_rows)
     tables = build_city_summary_tables(completed)
-    baselines = ("cons_gp", "maxred_cons_gp", "cons_mp", "cons_sagp", "dense_h2o_lq_b0_sagp", "target_only_lq_fs30m_sagp", "source_placebo_lq_b0_sagp")
+    baselines_mp = (
+        "cons_gp", "maxred_cons_gp", "cons_mp", "cons_sagp",
+        "dense_h2o_lq_b0_mp", "target_only_lq_fs30m_mp", "source_placebo_lq_b0_mp",
+    )
+    baselines_sagp = (
+        "cons_gp", "maxred_cons_gp", "cons_mp", "cons_sagp",
+        "dense_h2o_lq_b0_sagp", "target_only_lq_fs30m_sagp", "source_placebo_lq_b0_sagp",
+    )
     if any(row["policy"] == "mplight_cv_ep16" for row in frozen_rows):
-        baselines += ("mplight_cv_ep16",)
+        baselines_mp += ("mplight_cv_ep16",)
+        baselines_sagp += ("mplight_cv_ep16",)
     paired = {
-        cand: paired_three_city_audit(completed, candidate_policy=cand, comparator_policies=baselines)
+        cand: paired_three_city_audit(
+            completed,
+            candidate_policy=cand,
+            comparator_policies=baselines_mp if cand.endswith("_mp") else baselines_sagp,
+        )
         for cand in (
             "cfcmt_lq_b0_gp",
             "cfcmt_lq_b0_mp",
@@ -640,6 +656,7 @@ def run_eval_closed_loop(
             "cfcmt_lq_fs30m_gp",
             "cfcmt_lq_fs30m_mp",
             "cfcmt_lq_fs30m_sagp",
+            "cfcmt_lq_fs60m_mp",
             "cfcmt_lq_fs60m_sagp",
         )
         if cand in tables["policies"]
@@ -660,7 +677,7 @@ def run_eval_closed_loop(
         city_tables=tables, paired_audits=paired, offline_audit=offline_audit,
     )
     (r_dir / "version_report.md").write_text(report_md, encoding="utf-8")
-    result_cap = MAX_RESULT_DIR_BYTES_EXPANDED if eval_split == "virgin" and expanded_virgin_count else MAX_RESULT_DIR_BYTES_DEFAULT
+    result_cap = MAX_RESULT_DIR_BYTES_EXPANDED if eval_split == "virgin" else MAX_RESULT_DIR_BYTES_DEFAULT
     audit_result_dir_hygiene(r_dir, max_total_bytes=result_cap)
     return summary
 

@@ -69,9 +69,13 @@ def _mock_eval_worker(task: dict[str, Any]) -> dict[str, Any]:
         "cfcmt_lq_fs30m_gp": -0.5,
         "cfcmt_lq_fs30m_mp": -3.0,
         "cfcmt_lq_fs30m_sagp": -4.0,
+        "cfcmt_lq_fs60m_mp": -3.5,
         "cfcmt_lq_fs60m_sagp": -4.5,
+        "dense_h2o_lq_b0_mp": 2.0,
         "dense_h2o_lq_b0_sagp": 2.5,
+        "target_only_lq_fs30m_mp": 3.5,
         "target_only_lq_fs30m_sagp": 4.0,
+        "source_placebo_lq_b0_mp": 8.5,
         "source_placebo_lq_b0_sagp": 9.0,
     }[pol]
     jitter = float((seed % 17) * 0.25)
