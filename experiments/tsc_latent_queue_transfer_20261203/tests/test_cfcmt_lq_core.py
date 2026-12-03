@@ -33,6 +33,7 @@ from experiments.tsc_latent_queue_transfer_20261203.lane_features import (
 )
 from experiments.tsc_latent_queue_transfer_20261203.cfcmt_lq_model import (
     AnalyticalPressureConfig,
+    DeconfoundedDenseH2OLatentQueueEstimator,
     DenseH2OLatentQueueEstimator,
     FactoredLatentQueueEstimator,
     SourcePlaceboLatentQueueEstimator,
@@ -968,3 +969,38 @@ def test_empirical_bayes_oof_admission_threshold_guards_marginal_noise() -> None
     )
     assert ad_big.a > 1.2 and ad_big.b > 1.0
     assert ad_big.oof_mse_after < 0.95 * ad_big.oof_mse_before
+    assert ad_tiny.to_dict()["oof_mse_best_candidate"] <= ad_tiny.oof_mse_before + 1e-12
+
+
+def test_deconfounded_dense_estimator_and_sparse_active_red_identity_prior() -> None:
+    """Verify DeconfoundedDenseH2O excludes static geometry and sparse active-red retains identity prior."""
+    rng = np.random.default_rng(4242)
+    src_ds = _make_synthetic_dataset(rng, 240)
+    est = DeconfoundedDenseH2OLatentQueueEstimator(max_iter=10).fit(src_ds, random_state=42)
+    expected_w = len(MECHANISM_FEATURE_NAMES["dense_deconf"])
+    assert expected_w == len(MECHANISM_FEATURE_NAMES["dense"]) - len(STATIC_GEOMETRY_FEATURE_NAMES)
+    for head in est.models_.values():
+        assert head.n_features_in_ == expected_w
+
+    # Perturbing static geometry columns in X_dense must have ZERO effect on DeconfoundedDenseH2O
+    bundle_a = _dataset_to_bundle(src_ds)
+    ds_b = {k: v.copy() if isinstance(v, np.ndarray) else v for k, v in src_ds.items()}
+    for gname in STATIC_GEOMETRY_FEATURE_NAMES:
+        col = MECHANISM_FEATURE_NAMES["dense"].index(gname)
+        ds_b["X_dense"][:, col] += 999.0
+    pred_a = est.predict(bundle_a)
+    pred_b = est.predict(_dataset_to_bundle(ds_b))
+    np.testing.assert_array_equal(pred_a.q_eff, pred_b.q_eff)
+    np.testing.assert_array_equal(pred_a.down_occ, pred_b.down_occ)
+
+    # Sparse active-red support (all rows drained green) must keep identity prior `(a=1, b=0)`,
+    # never falling back to ungated green-floor fitting.
+    tgt_green_only = _make_synthetic_dataset(rng, 40, bias_shift=3.0, seeds=(5057, 6067))
+    idx_g = MECHANISM_FEATURE_NAMES["halted"].index("is_green_now")
+    idx_c = MECHANISM_FEATURE_NAMES["halted"].index("cv_halted_count")
+    tgt_green_only["X_halted"][:, idx_g] = 1.0
+    tgt_green_only["X_halted"][:, idx_c] = 0.0
+    fact = FactoredLatentQueueEstimator(max_iter=10).fit(src_ds, random_state=42)
+    audit = fact.adapt_few_shot(tgt_green_only, group_ids=tgt_green_only["seed_ids"])
+    assert audit["halted"]["a"] == 1.0 and audit["halted"]["b"] == 0.0
+    assert audit["halted"]["gate_positive_bias_to_active_red"] is True

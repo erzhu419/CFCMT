@@ -37,6 +37,7 @@ PILOT_ROOT="${PILOT_ROOT:-${WORK_BASE}/CFCMT_partial_cv_pilot_20261118}"
 # Preserve paths relative to the caller before changing to the checkout.
 [[ "$DATA_DIR" == /* ]] || DATA_DIR="$PWD/$DATA_DIR"
 [[ "$RESULT_DIR" == /* ]] || RESULT_DIR="$PWD/$RESULT_DIR"
+[[ "$PILOT_ROOT" == /* ]] || PILOT_ROOT="$PWD/$PILOT_ROOT"
 if [[ -n "$CONTROL_LAW_JSON" && "$CONTROL_LAW_JSON" != /* ]]; then
     CONTROL_LAW_JSON="$PWD/$CONTROL_LAW_JSON"
 fi
@@ -45,6 +46,10 @@ if [[ -n "$FROZEN_RL_JSON" && "$FROZEN_RL_JSON" != /* ]]; then
 fi
 cd "$CODE_ROOT"
 CODE_ROOT="$PWD"
+
+# Pin SUMO 1.22.0 by default for exact parity with frozen MPLight-CV ep16;
+# override CFCMT_EXPECTED_SUMO_VERSION="" explicitly for standalone SUMO 1.25 sweeps.
+export CFCMT_EXPECTED_SUMO_VERSION="${CFCMT_EXPECTED_SUMO_VERSION-1.22.0}"
 
 # Node-portable SUMO + Python 3.10 runtime resolution (supports jtl110gpu2, jtl110gpu,
 # jtl311linux, and HPC node001-node006 without require_node pinning).

@@ -81,6 +81,7 @@ ERROR_SLICES: tuple[str, ...] = (
     "overall",
     "cv_veh == 0",
     "cv_veh >= 1",
+    "true_down_occ >= 15%",
     "true_down_occ >= 40%",
     "true_halted == 0",
 )
@@ -178,6 +179,7 @@ def accumulate_lane_error_batch(
         "overall": np.ones_like(y_halted, dtype=bool),
         "cv_veh == 0": cv_veh == 0.0,
         "cv_veh >= 1": cv_veh >= 1.0,
+        "true_down_occ >= 15%": y_down_occ >= 15.0,
         "true_down_occ >= 40%": y_down_occ >= 40.0,
         "true_halted == 0": y_halted == 0.0,
     }
@@ -359,6 +361,7 @@ def run_stage0_cell_worker(task: dict[str, Any]) -> dict[str, Any]:
     sumo_api = load_libsumo()
     phys_acc = _empty_accumulators()
     anchor_acc = _empty_accumulators()
+    down_occ_samples: list[np.ndarray] = []
 
     with tempfile.TemporaryDirectory(prefix="cfcmt_stage0_") as tmp_dir:
         tripinfo_path = Path(tmp_dir) / "tripinfo.xml"
@@ -405,6 +408,7 @@ def run_stage0_cell_worker(task: dict[str, Any]) -> dict[str, Any]:
                         true_map, _, _, _ = _query_ground_truth_lane_arrays(
                             sumo_api, bundle.lane_ids, observer.in_to_out_lanes
                         )
+                        down_occ_samples.append(true_map["down_occ"].astype(np.float32))
                         cv_veh_counts = np.array(
                             [observer.observations[l].cv_veh_count for l in bundle.lane_ids],
                             dtype=np.float64,
@@ -571,6 +575,15 @@ def run_stage0_cell_worker(task: dict[str, Any]) -> dict[str, Any]:
     if part == "part_a":
         out["phys_acc"] = phys_acc
         out["anchor_acc"] = anchor_acc
+        if down_occ_samples:
+            occ_all = np.concatenate(down_occ_samples)
+            out["down_occ_quantiles"] = {
+                "p50": round(float(np.percentile(occ_all, 50)), 2),
+                "p90": round(float(np.percentile(occ_all, 90)), 2),
+                "p95": round(float(np.percentile(occ_all, 95)), 2),
+                "p99": round(float(np.percentile(occ_all, 99)), 2),
+                "max": round(float(np.max(occ_all)), 2),
+            }
     return out
 
 
@@ -592,6 +605,7 @@ def summarize_stage0_results(
     all_phys: list[Mapping[str, Any]] = []
     all_anc: list[Mapping[str, Any]] = []
 
+    by_scen_q: dict[str, list[Mapping[str, float]]] = {}
     for r in part_a_rows:
         scen = str(r["scenario"])
         fam = str(r["family"])
@@ -601,6 +615,16 @@ def summarize_stage0_results(
         by_fam_anc.setdefault(fam, []).append(r["anchor_acc"])
         all_phys.append(r["phys_acc"])
         all_anc.append(r["anchor_acc"])
+        if "down_occ_quantiles" in r:
+            by_scen_q.setdefault(scen, []).append(r["down_occ_quantiles"])
+
+    by_scen_down_occ_quantiles = {
+        scen: {
+            k: round(float(np.mean([q[k] for q in qlist])), 2)
+            for k in ("p50", "p90", "p95", "p99", "max")
+        }
+        for scen, qlist in sorted(by_scen_q.items())
+    }
 
     part_a_summary = {
         "pooled_cons_gp_phys": finalize_error_metrics(merge_error_accumulators(all_phys)),
@@ -613,6 +637,7 @@ def summarize_stage0_results(
             scen: finalize_error_metrics(merge_error_accumulators(accs))
             for scen, accs in sorted(by_scen_phys.items())
         },
+        "by_scenario_down_occ_quantiles": by_scen_down_occ_quantiles,
     }
 
     # Part B aggregation
@@ -753,6 +778,22 @@ def render_stage0_markdown_report(summary: Mapping[str, Any]) -> str:
             f"| {row['q_eff']['rmse']:.2f} ({row['q_eff']['bias']:+.2f}) "
             f"| {row['down_occ']['rmse']:.2f} ({row['down_occ']['bias']:+.2f}) |"
         )
+
+    q_by_scen = summary["part_a_lane_error_audit"].get("by_scenario_down_occ_quantiles")
+    if q_by_scen:
+        lines.extend(
+            [
+                "",
+                "## Part A2: Downstream Occupancy Quantiles (`true_down_occ`, %)",
+                "",
+                "| Scenario | p50 | p90 | p95 | p99 | max |",
+                "| :--- | ---: | ---: | ---: | ---: | ---: |",
+            ]
+        )
+        for scen, qm in sorted(q_by_scen.items()):
+            lines.append(
+                f"| `{scen}` | {qm['p50']:.2f} | {qm['p90']:.2f} | {qm['p95']:.2f} | {qm['p99']:.2f} | {qm['max']:.2f} |"
+            )
 
     lines.extend(
         [

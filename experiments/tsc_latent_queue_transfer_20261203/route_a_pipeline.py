@@ -29,6 +29,7 @@ import numpy as np
 
 from experiments.tsc_latent_queue_transfer_20261203.cfcmt_lq_model import (
     AnalyticalPressureConfig,
+    DeconfoundedDenseH2OLatentQueueEstimator,
     DenseH2OLatentQueueEstimator,
     FactoredLatentQueueEstimator,
     LaneStatePrediction,
@@ -38,6 +39,10 @@ from experiments.tsc_latent_queue_transfer_20261203.cfcmt_lq_model import (
     select_phase_from_lane_estimates,
 )
 from experiments.tsc_latent_queue_transfer_20261203.lane_features import (
+    DENSE_FEATURE_NAMES,
+    DOWN_OCC_FEATURE_NAMES,
+    HALTED_FEATURE_NAMES,
+    MOVING_FEATURE_NAMES,
     LaneFeatureBundle,
     extract_lane_mechanism_features,
     reconstruct_effective_lane_demand,
@@ -54,6 +59,8 @@ from experiments.tsc_latent_queue_transfer_20261203.scenario_registry import (
     SOURCE_SCENARIO_DOMAINS,
     SOURCE_SEEDS,
     TARGET_FAMILIES,
+    VIRGIN_LA_JINAN_SEEDS,
+    VIRGIN_SALTLAKE_SEEDS,
     audit_result_dir_hygiene,
     resolve_adaptation_seeds,
     resolve_source_scenarios,
@@ -93,11 +100,19 @@ CLOSED_LOOP_POLICIES: tuple[str, ...] = (
     "cfcmt_lq_fs60m_sagp",
     "dense_h2o_lq_b0_mp",
     "dense_h2o_lq_b0_sagp",
+    "deconf_dense_h2o_lq_b0_mp",
+    "deconf_dense_h2o_lq_b0_sagp",
     "target_only_lq_fs30m_mp",
     "target_only_lq_fs30m_sagp",
     "source_placebo_lq_b0_mp",
     "source_placebo_lq_b0_sagp",
 )
+EXPECTED_FEATURE_WIDTHS: dict[str, int] = {
+    "X_halted": len(HALTED_FEATURE_NAMES),
+    "X_moving": len(MOVING_FEATURE_NAMES),
+    "X_down_occ": len(DOWN_OCC_FEATURE_NAMES),
+    "X_dense": len(DENSE_FEATURE_NAMES),
+}
 FEW_SHOT_BUDGETS_MIN: tuple[int, ...] = (15, 30, 60)
 OFFLINE_ESTIMATE_KEYS = ("halted", "moving", "q_eff", "down_occ")
 CONS_GP_ESTIMATES_KEY = "cons_gp_estimates"
@@ -119,11 +134,36 @@ def _p_tag(p_cv: float) -> str:
 def load_control_law_config(control_law_json: Path | None) -> AnalyticalPressureConfig:
     """Resolve universal SAGP control law from JSON (raw config or Stage-0 summary)."""
     if control_law_json is None:
-        return UNIVERSAL_LAW_SPECS["sagp_light"]
+        return UNIVERSAL_LAW_SPECS["sagp_strong"]
     raw = json.loads(Path(control_law_json).read_text(encoding="utf-8"))
     cfg_dict = raw.get("recommended_universal_sagp_config", raw)
     allowed = {k: cfg_dict[k] for k in AnalyticalPressureConfig.__dataclass_fields__ if k in cfg_dict}
     return AnalyticalPressureConfig(**allowed)
+
+
+def _validate_dataset_schema(
+    ds: Mapping[str, np.ndarray],
+    *,
+    context: str,
+    expected_seeds: Sequence[int] | None = None,
+) -> None:
+    """Fail closed if a cached NPZ has stale v2/v1 feature widths or wrong seed partition."""
+    for key, width in EXPECTED_FEATURE_WIDTHS.items():
+        if key not in ds:
+            raise ValueError(f"{context}: missing required feature array {key!r}")
+        arr = np.asarray(ds[key])
+        if arr.ndim != 2 or int(arr.shape[1]) != width:
+            raise ValueError(
+                f"{context}: {key} width mismatch (expected {width}, got shape {arr.shape}). "
+                "Rerun collection into a clean data directory."
+            )
+    if expected_seeds is not None and "seed_ids" in ds:
+        found = {int(s) for s in np.unique(ds["seed_ids"])}
+        allowed = {int(s) for s in expected_seeds}
+        if not found or not found.issubset(allowed):
+            raise ValueError(
+                f"{context}: unexpected seed_ids {sorted(found)} (expected subset of {sorted(allowed)})"
+            )
 
 
 def _concat_npz_files(npz_paths: Sequence[Path], out_path: Path, array_keys: Sequence[str]) -> int:
@@ -384,8 +424,14 @@ def _run_collection_stage(
         if enable_resume and p.is_file():
             with np.load(p, allow_pickle=False) as d:
                 if all(k in d.files for k in array_keys):
-                    rows.append({"scenario": t["scenario"], "domain": t["domain"], "seed": t["seed"], "n_rows": int(d["y_halted"].shape[0]), "state_restores": 0})
-                    continue
+                    widths_ok = all(
+                        d[k].ndim == 2 and int(d[k].shape[1]) == w
+                        for k, w in EXPECTED_FEATURE_WIDTHS.items()
+                    )
+                    seeds_ok = set(np.unique(d["seed_ids"]).tolist()) == {int(t["seed"])}
+                    if widths_ok and seeds_ok:
+                        rows.append({"scenario": t["scenario"], "domain": t["domain"], "seed": t["seed"], "n_rows": int(d["y_halted"].shape[0]), "state_restores": 0})
+                        continue
         pending.append(t)
     total, done = len(tasks), len(rows)
     print(f"SCHEDULEURM_PROGRESS stage={stage} done={done}/{total} pct={100.0 * done / max(total, 1):.1f}", flush=True)
@@ -414,15 +460,23 @@ def run_fit_models(*, data_dir: Path, result_dir: Path, p_cv: float = 0.10, adap
 
     with np.load(ds_dir / f"source_passive_{ptag}.npz", allow_pickle=False) as s_npz:
         src_ds = {k: s_npz[k] for k in s_npz.files}
+    _validate_dataset_schema(src_ds, context="source_passive", expected_seeds=SOURCE_SEEDS)
 
     cfcmt_b0 = FactoredLatentQueueEstimator().fit(src_ds, random_state=random_state)
     dense_b0 = DenseH2OLatentQueueEstimator().fit(src_ds, random_state=random_state)
+    deconf_dense_b0 = DeconfoundedDenseH2OLatentQueueEstimator().fit(src_ds, random_state=random_state)
     placebo_b0 = SourcePlaceboLatentQueueEstimator().fit(src_ds, random_state=random_state)
 
-    for name, obj in (("cfcmt_lq_b0", cfcmt_b0), ("dense_h2o_lq_b0", dense_b0), ("source_placebo_lq_b0", placebo_b0)):
+    for name, obj in (
+        ("cfcmt_lq_b0", cfcmt_b0),
+        ("dense_h2o_lq_b0", dense_b0),
+        ("deconf_dense_h2o_lq_b0", deconf_dense_b0),
+        ("source_placebo_lq_b0", placebo_b0),
+    ):
         with open(m_dir / f"{name}.pkl", "wb") as fh:
             pickle.dump(obj, fh)
 
+    expected_adapt_seeds = resolve_adaptation_seeds(adapt_draw_index)
     by_family: dict[str, dict[str, Any]] = {}
     adapt_diagnostics: dict[str, dict[str, Any]] = {}
     for fam in TARGET_FAMILIES:
@@ -431,6 +485,11 @@ def run_fit_models(*, data_dir: Path, result_dir: Path, p_cv: float = 0.10, adap
             continue
         with np.load(t_path, allow_pickle=False) as t_npz:
             t_full = {k: t_npz[k] for k in t_npz.files}
+        _validate_dataset_schema(
+            t_full,
+            context=f"target_adapt_{fam}_d{adapt_draw_index}",
+            expected_seeds=expected_adapt_seeds,
+        )
         epochs = np.asarray(t_full["epoch_sec"], dtype=np.float64)
         eval_mask = epochs >= WARMUP_SEC + 1800.0
         eval_epochs = epochs[eval_mask]
@@ -450,7 +509,12 @@ def run_fit_models(*, data_dir: Path, result_dir: Path, p_cv: float = 0.10, adap
             "cons_gp_estimator": _offline_error_metrics(cons_gp, t_eval),
         }
         fam_adapt: dict[str, Any] = {}
-        for mname, mobj in (("cfcmt_lq_b0", cfcmt_b0), ("dense_h2o_lq_b0", dense_b0), ("source_placebo_lq_b0", placebo_b0)):
+        for mname, mobj in (
+            ("cfcmt_lq_b0", cfcmt_b0),
+            ("dense_h2o_lq_b0", dense_b0),
+            ("deconf_dense_h2o_lq_b0", deconf_dense_b0),
+            ("source_placebo_lq_b0", placebo_b0),
+        ):
             fam_audit[mname] = _offline_error_metrics(_prediction_arrays(mobj.predict(eval_bundle)), t_eval)
 
         for bmin in FEW_SHOT_BUDGETS_MIN:
@@ -500,6 +564,7 @@ def _policy_spec(policy: str, family: str, models_dir: Path, sagp_cfg: Analytica
         "cfcmt_lq_fs30m_gp": f"cfcmt_lq_fs30m_{family}.pkl", "cfcmt_lq_fs30m_mp": f"cfcmt_lq_fs30m_{family}.pkl", "cfcmt_lq_fs30m_sagp": f"cfcmt_lq_fs30m_{family}.pkl",
         "cfcmt_lq_fs60m_mp": f"cfcmt_lq_fs60m_{family}.pkl", "cfcmt_lq_fs60m_sagp": f"cfcmt_lq_fs60m_{family}.pkl",
         "dense_h2o_lq_b0_mp": "dense_h2o_lq_b0.pkl", "dense_h2o_lq_b0_sagp": "dense_h2o_lq_b0.pkl",
+        "deconf_dense_h2o_lq_b0_mp": "deconf_dense_h2o_lq_b0.pkl", "deconf_dense_h2o_lq_b0_sagp": "deconf_dense_h2o_lq_b0.pkl",
         "target_only_lq_fs30m_mp": f"target_only_lq_fs30m_{family}.pkl", "target_only_lq_fs30m_sagp": f"target_only_lq_fs30m_{family}.pkl",
         "source_placebo_lq_b0_mp": "source_placebo_lq_b0.pkl", "source_placebo_lq_b0_sagp": "source_placebo_lq_b0.pkl",
     }
@@ -529,7 +594,11 @@ def _load_eval_checkpoint(path: Path, metadata: Mapping[str, Any]) -> dict[str, 
 
 
 def _load_frozen_rl_rows(
-    path: Path, *, eval_cells: set[tuple[str, int]], p_cv: float,
+    path: Path,
+    *,
+    eval_cells: set[tuple[str, int]],
+    p_cv: float,
+    require_complete_cells: set[tuple[str, int]] | None = None,
 ) -> list[dict[str, Any]]:
     raw = json.loads(path.read_text(encoding="utf-8"))
     rows = raw["rows"] if isinstance(raw, dict) else raw
@@ -537,7 +606,11 @@ def _load_frozen_rl_rows(
     matched = []
     for row in rows:
         policy = str(row["policy"])
-        if policy not in FROZEN_RL_POLICIES or float(row.get("p_cv", p_cv)) != float(p_cv):
+        if policy not in FROZEN_RL_POLICIES:
+            continue
+        if "p_cv" not in row:
+            raise ValueError(f"Frozen RL row missing explicit p_cv in {path}: {row}")
+        if abs(float(row["p_cv"]) - float(p_cv)) > 1e-9:
             continue
         scenario, seed = str(row["scenario"]), int(row["seed"])
         if (scenario, seed) not in eval_cells:
@@ -551,7 +624,24 @@ def _load_frozen_rl_rows(
             "mean_waiting_sec": float(row["mean_waiting_sec"]), "system_vehicle_hours": float(row["system_vehicle_hours"]),
             **{k: row[k] for k in ("completion_ratio", "switch_count", "spillback_occ40_frac", "collision_incidents", "starting_teleports") if k in row},
         })
+    if require_complete_cells:
+        ep16_cells = {(r["scenario"], int(r["seed"])) for r in matched if r["policy"] == "mplight_cv_ep16"}
+        missing = sorted(require_complete_cells - ep16_cells)
+        if missing:
+            raise ValueError(
+                f"Frozen RL archive {path} missing {len(missing)} required benchmark cells for mplight_cv_ep16 at p_cv={p_cv}: {missing[:5]}"
+            )
     return matched
+
+
+def _detect_runtime_sumo_version() -> str:
+    expected = os.environ.get("CFCMT_EXPECTED_SUMO_VERSION", "").strip()
+    try:
+        from cf_h2o.sumo_runtime import libsumo_version, load_libsumo
+
+        return libsumo_version(load_libsumo())
+    except Exception:
+        return expected or "unverified_mock"
 
 
 def run_eval_closed_loop(
@@ -565,20 +655,32 @@ def run_eval_closed_loop(
 ) -> dict[str, Any]:
     """Run closed-loop target evaluation and write compact summary + `version_report.md`."""
     d_dir, r_dir = validate_data_and_result_dirs(data_dir, result_dir)
+    if eval_split == "virgin" and control_law_json is None and any(str(p).endswith("_sagp") for p in policies):
+        raise ValueError(
+            "Virgin confirmation with SAGP policies requires an explicit --control-law-json from Stage-0."
+        )
     ptag = _p_tag(p_cv)
     m_dir = d_dir / "models" / f"{ptag}_d{adapt_draw_index}"
     ckpt_dir = d_dir / f"eval_ckpts_{eval_split}_{ptag}_d{adapt_draw_index}"
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     sagp_cfg = load_control_law_config(control_law_json)
+    runtime_sumo_ver = (
+        _detect_runtime_sumo_version()
+        if worker_fn is eval_closed_loop_cell_worker
+        else "mock_worker"
+    )
     target_scens = resolve_target_scenarios(staged_scenarios_dir=staged_scenarios_dir, ext_targets_dir=ext_targets_dir, must_exist=True)
 
     tasks: list[tuple[Path, dict[str, Any], dict[str, Any]]] = []
     model_hashes: dict[Path, str] = {}
+    sumocfg_hashes: dict[Path, str] = {}
     eval_cells: set[tuple[str, int]] = set()
     for scen, cfg_path in target_scens.items():
         fam = SCENARIO_TO_TARGET_FAMILY[scen]
         seeds = target_eval_seeds_for_split(fam, eval_split, expanded_virgin_count=expanded_virgin_count)
         eval_cells.update((scen, seed) for seed in seeds)
+        if cfg_path not in sumocfg_hashes:
+            sumocfg_hashes[cfg_path] = _sha256_file(cfg_path) if cfg_path.is_file() else "missing"
         for pol in policies:
             pcfg, mpath = _policy_spec(pol, fam, m_dir, sagp_cfg)
             if mpath is not None and mpath not in model_hashes:
@@ -586,6 +688,8 @@ def run_eval_closed_loop(
             config = {
                 "policy": pol, "p_cv": float(p_cv), "pressure_cfg": asdict(pcfg),
                 "model_file_sha256": model_hashes[mpath] if mpath is not None else None,
+                "sumo_version": runtime_sumo_ver,
+                "sumocfg_sha256": sumocfg_hashes[cfg_path],
             }
             config_bytes = json.dumps(config, sort_keys=True, separators=(",", ":")).encode("utf-8")
             fingerprint = hashlib.sha256(config_bytes).hexdigest()[:12]
@@ -596,7 +700,22 @@ def run_eval_closed_loop(
 
     frozen_rows = []
     if frozen_rl_json is not None and eval_split == "virgin":
-        frozen_rows = _load_frozen_rl_rows(frozen_rl_json, eval_cells=eval_cells, p_cv=p_cv)
+        bench_cells = {
+            (scen, seed)
+            for scen in target_scens
+            for seed in (
+                VIRGIN_SALTLAKE_SEEDS
+                if SCENARIO_TO_TARGET_FAMILY[scen] == "saltlake"
+                else VIRGIN_LA_JINAN_SEEDS
+            )
+            if (scen, seed) in eval_cells
+        }
+        frozen_rows = _load_frozen_rl_rows(
+            frozen_rl_json,
+            eval_cells=eval_cells,
+            p_cv=p_cv,
+            require_complete_cells=bench_cells if len(bench_cells) == 60 else None,
+        )
 
     completed, pending = [], []
     for ckpt, metadata, task in tasks:
@@ -634,11 +753,13 @@ def run_eval_closed_loop(
     tables = build_city_summary_tables(completed)
     baselines_mp = (
         "cons_gp", "maxred_cons_gp", "cons_mp", "cons_sagp",
-        "dense_h2o_lq_b0_mp", "target_only_lq_fs30m_mp", "source_placebo_lq_b0_mp",
+        "dense_h2o_lq_b0_mp", "deconf_dense_h2o_lq_b0_mp",
+        "target_only_lq_fs30m_mp", "source_placebo_lq_b0_mp",
     )
     baselines_sagp = (
         "cons_gp", "maxred_cons_gp", "cons_mp", "cons_sagp",
-        "dense_h2o_lq_b0_sagp", "target_only_lq_fs30m_sagp", "source_placebo_lq_b0_sagp",
+        "dense_h2o_lq_b0_sagp", "deconf_dense_h2o_lq_b0_sagp",
+        "target_only_lq_fs30m_sagp", "source_placebo_lq_b0_sagp",
     )
     if any(row["policy"] == "mplight_cv_ep16" for row in frozen_rows):
         baselines_mp += ("mplight_cv_ep16",)
@@ -666,11 +787,19 @@ def run_eval_closed_loop(
     sorted_rows = sorted(completed, key=lambda r: (str(r["scenario"]), int(r["seed"]), str(r["policy"])))
     summary = {
         "stage": "eval_closed_loop", "eval_split": eval_split, "p_cv": float(p_cv),
-        "adapt_draw_index": int(adapt_draw_index), "universal_sagp_config": asdict(sagp_cfg),
+        "adapt_draw_index": int(adapt_draw_index), "sumo_version": runtime_sumo_ver,
+        "universal_sagp_config": asdict(sagp_cfg),
         "city_tables": tables, "paired_audits": paired, "cell_count": len(completed),
         "rows": sorted_rows,
     }
-    (r_dir / "closed_loop_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    if len(completed) > 400:
+        (r_dir / "closed_loop_summary.json").write_text(
+            json.dumps(summary, separators=(",", ":")) + "\n", encoding="utf-8"
+        )
+    else:
+        (r_dir / "closed_loop_summary.json").write_text(
+            json.dumps(summary, indent=2) + "\n", encoding="utf-8"
+        )
     report_md = render_version_report_md(
         title=f"Route-A CFCMT-LQ Evaluation Report ({eval_split})",
         metadata={"eval_split": eval_split, "p_cv": p_cv, "adapt_draw_index": adapt_draw_index, "sagp_law": sagp_cfg.law, "cells": len(completed)},

@@ -73,6 +73,8 @@ def _mock_eval_worker(task: dict[str, Any]) -> dict[str, Any]:
         "cfcmt_lq_fs60m_sagp": -4.5,
         "dense_h2o_lq_b0_mp": 2.0,
         "dense_h2o_lq_b0_sagp": 2.5,
+        "deconf_dense_h2o_lq_b0_mp": 0.8,
+        "deconf_dense_h2o_lq_b0_sagp": 1.1,
         "target_only_lq_fs30m_mp": 3.5,
         "target_only_lq_fs30m_sagp": 4.0,
         "source_placebo_lq_b0_mp": 8.5,
@@ -261,7 +263,7 @@ def test_synthetic_fit_adapt_and_mock_eval_end_to_end(tmp_path: Path) -> None:
         assert audit["physics_anchor"] != audit["cons_gp_estimator"]
         assert set(audit["cons_gp_estimator"].values()) == {1.25}
     m_dir = d_dir / "models" / "p10_d-1"
-    for expected in ("cfcmt_lq_b0.pkl", "dense_h2o_lq_b0.pkl", "source_placebo_lq_b0.pkl", "cfcmt_lq_fs15m_la.pkl", "cfcmt_lq_fs30m_la.pkl", "cfcmt_lq_fs60m_la.pkl", "target_only_lq_fs30m_la.pkl"):
+    for expected in ("cfcmt_lq_b0.pkl", "dense_h2o_lq_b0.pkl", "deconf_dense_h2o_lq_b0.pkl", "source_placebo_lq_b0.pkl", "cfcmt_lq_fs15m_la.pkl", "cfcmt_lq_fs30m_la.pkl", "cfcmt_lq_fs60m_la.pkl", "target_only_lq_fs30m_la.pkl"):
         assert (m_dir / expected).is_file()
 
     # Create dummy target .sumocfg paths matching scenario_registry
@@ -337,7 +339,7 @@ def test_frozen_rl_hooks_into_virgin_holm_comparison(tmp_path: Path, monkeypatch
     model_path.parent.mkdir(parents=True)
     model_path.write_bytes(b"model")
     matched = [
-        {"scenario": scenario, "seed": seed, "policy": policy, "mean_waiting_sec": 100.0, "system_vehicle_hours": 180.0}
+        {"scenario": scenario, "seed": seed, "policy": policy, "p_cv": 0.10, "mean_waiting_sec": 100.0, "system_vehicle_hours": 180.0}
         for scenario, seed in ((scenarios[0], 920101), (scenarios[1], 920101), (scenarios[3], 930101))
         for policy in ("mplight_cv_ep16", "transfer_mplight_cv_ep2")
     ]

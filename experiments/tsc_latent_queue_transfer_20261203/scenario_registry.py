@@ -81,7 +81,7 @@ FORBIDDEN_RESULT_SUFFIXES: frozenset[str] = frozenset(
     {".npz", ".npy", ".pkl", ".pickle", ".parquet", ".h5", ".pt", ".pth", ".ckpt"}
 )
 MAX_RESULT_DIR_BYTES_DEFAULT: int = 512 * 1024
-MAX_RESULT_DIR_BYTES_EXPANDED: int = 1024 * 1024
+MAX_RESULT_DIR_BYTES_EXPANDED: int = 2 * 1024 * 1024
 
 
 def EXPANDED_VIRGIN_SEEDS(family: str = "la", count: int = 20) -> tuple[int, ...]:

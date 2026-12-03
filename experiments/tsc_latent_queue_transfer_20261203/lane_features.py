@@ -98,19 +98,30 @@ DOWN_OCC_FEATURE_NAMES: tuple[str, ...] = (
     "has_down_lanes",
 )
 
-DENSE_FEATURE_NAMES: tuple[str, ...] = tuple(
+DENSE_DECONF_FEATURE_NAMES: tuple[str, ...] = tuple(
     dict.fromkeys(
         HALTED_FEATURE_NAMES
         + MOVING_FEATURE_NAMES
         + DOWN_OCC_FEATURE_NAMES
+    )
+)
+
+DENSE_FEATURE_NAMES: tuple[str, ...] = tuple(
+    dict.fromkeys(
+        DENSE_DECONF_FEATURE_NAMES
         + STATIC_GEOMETRY_FEATURE_NAMES
     )
+)
+
+DENSE_DECONF_COL_INDICES: tuple[int, ...] = tuple(
+    DENSE_FEATURE_NAMES.index(name) for name in DENSE_DECONF_FEATURE_NAMES
 )
 
 MECHANISM_FEATURE_NAMES: dict[str, tuple[str, ...]] = {
     "halted": HALTED_FEATURE_NAMES,
     "moving": MOVING_FEATURE_NAMES,
     "down_occ": DOWN_OCC_FEATURE_NAMES,
+    "dense_deconf": DENSE_DECONF_FEATURE_NAMES,
     "dense": DENSE_FEATURE_NAMES,
 }
 
