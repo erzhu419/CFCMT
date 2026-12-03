@@ -1,0 +1,258 @@
+"""Pure-Python unit & synthetic integration tests for Route-A CFCMT-LQ pipeline.
+
+Runs cleanly in local WSL with zero `libsumo` dependency.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+
+from experiments.tsc_latent_queue_transfer_20261203.lane_features import (
+    DENSE_FEATURE_NAMES,
+    DOWN_OCC_FEATURE_NAMES,
+    HALTED_FEATURE_NAMES,
+    JAM_SPACING_M,
+    MOVING_FEATURE_NAMES,
+    reconstruct_effective_lane_demand,
+)
+from experiments.tsc_latent_queue_transfer_20261203.route_a_pipeline import (
+    CLOSED_LOOP_POLICIES,
+    load_control_law_config,
+    run_eval_closed_loop,
+    run_fit_models,
+    slice_dataset_by_budget_minutes,
+)
+from experiments.tsc_latent_queue_transfer_20261203.scenario_registry import (
+    ADAPT_SEEDS,
+    DEV_SEEDS,
+    TARGET_FAMILIES,
+    audit_result_dir_hygiene,
+    validate_data_and_result_dirs,
+)
+from experiments.tsc_latent_queue_transfer_20261203.stage0_dev_diagnostic import (
+    run_stage0_dev_diagnostic,
+    validate_stage0_seeds,
+)
+from experiments.tsc_latent_queue_transfer_20261203.stats_audit import (
+    build_city_summary_tables,
+    holm_bonferroni,
+    paired_block_sign_flip_and_bootstrap,
+    paired_three_city_audit,
+    render_version_report_md,
+)
+
+
+def _mock_eval_worker(task: dict[str, Any]) -> dict[str, Any]:
+    """Deterministic pure-Python mock worker for closed-loop evaluation smoke test."""
+    pol = str(task["policy"])
+    seed = int(task["seed"])
+    fam = str(task["family"])
+    fam_base = {"la": 42.0, "jinan": 58.0, "saltlake": 75.0}[fam]
+    pol_offset = {
+        "oracle_gp": -14.0,
+        "oracle_sagp": -16.0,
+        "cons_gp": 8.0,
+        "maxred_cons_gp": 6.5,
+        "cons_sagp": 5.5,
+        "cfcmt_lq_b0_gp": 1.0,
+        "cfcmt_lq_b0_sagp": -2.0,
+        "cfcmt_lq_fs30m_gp": -0.5,
+        "cfcmt_lq_fs30m_sagp": -4.0,
+        "cfcmt_lq_fs60m_sagp": -4.5,
+        "dense_h2o_lq_b0_sagp": 2.5,
+        "target_only_lq_fs30m_sagp": 4.0,
+        "source_placebo_lq_b0_sagp": 9.0,
+    }[pol]
+    jitter = float((seed % 17) * 0.25)
+    wait = fam_base + pol_offset + jitter
+    return {
+        "family": fam,
+        "scenario": str(task["scenario"]),
+        "seed": seed,
+        "policy": pol,
+        "mean_waiting_sec": round(wait, 4),
+        "system_vehicle_hours": round(wait * 1.8, 4),
+        "completion_ratio": 0.96,
+        "switch_count": 48,
+        "spillback_occ40_frac": 0.04,
+        "collision_incidents": 0,
+        "starting_teleports": 0,
+    }
+
+
+def _make_synthetic_dataset(
+    *,
+    n_rows: int,
+    domains: tuple[str, ...],
+    seeds: tuple[int, ...],
+    rng_seed: int,
+    bias_shift: float = 0.0,
+) -> dict[str, np.ndarray]:
+    rng = np.random.default_rng(rng_seed)
+    X_h = rng.normal(size=(n_rows, len(HALTED_FEATURE_NAMES))).astype(np.float32)
+    X_m = rng.normal(size=(n_rows, len(MOVING_FEATURE_NAMES))).astype(np.float32)
+    X_d = rng.normal(size=(n_rows, len(DOWN_OCC_FEATURE_NAMES))).astype(np.float32)
+    X_dense = rng.normal(size=(n_rows, len(DENSE_FEATURE_NAMES))).astype(np.float32)
+
+    lengths = rng.uniform(120.0, 260.0, size=n_rows).astype(np.float32)
+    cap = lengths / JAM_SPACING_M
+    lb_h = rng.uniform(0.0, 2.0, size=n_rows).astype(np.float32)
+    ub_h = np.maximum(cap, lb_h + 1.0).astype(np.float32)
+    anc_h = np.clip(lb_h + rng.uniform(1.0, 6.0, size=n_rows), lb_h, ub_h).astype(np.float32)
+
+    lb_m = rng.uniform(0.0, 1.5, size=n_rows).astype(np.float32)
+    ub_m = np.maximum(cap, lb_m + 1.0).astype(np.float32)
+    anc_m = np.clip(lb_m + rng.uniform(0.5, 4.0, size=n_rows), lb_m, ub_m).astype(np.float32)
+
+    lb_d = rng.uniform(0.0, 5.0, size=n_rows).astype(np.float32)
+    ub_d = np.full(n_rows, 100.0, dtype=np.float32)
+    anc_d = np.clip(lb_d + rng.uniform(5.0, 35.0, size=n_rows), lb_d, ub_d).astype(np.float32)
+
+    y_h = np.clip(anc_h + 1.2 * X_h[:, 0] + bias_shift + rng.normal(0, 0.3, n_rows), lb_h, ub_h).astype(np.float32)
+    y_m = np.clip(anc_m + 0.8 * X_m[:, 0] + 0.5 * bias_shift + rng.normal(0, 0.25, n_rows), lb_m, np.maximum(lb_m, cap - y_h)).astype(np.float32)
+    y_d = np.clip(anc_d + 4.0 * X_d[:, 0] + 2.0 * bias_shift + rng.normal(0, 1.0, n_rows), lb_d, ub_d).astype(np.float32)
+    y_q = reconstruct_effective_lane_demand(y_h, y_m, lengths).astype(np.float32)
+
+    seed_ids = np.array([seeds[i % len(seeds)] for i in range(n_rows)], dtype=np.int32)
+    epochs = np.linspace(60.0, 3590.0, n_rows, dtype=np.float32)
+    dom_ids = np.array([domains[i % len(domains)] for i in range(n_rows)])
+    scen_ids = np.array([f"scen_{d}" for d in dom_ids])
+
+    return {
+        "X_halted": X_h, "X_moving": X_m, "X_down_occ": X_d, "X_dense": X_dense,
+        "anchor_halted": anc_h, "anchor_moving": anc_m, "anchor_down_occ": anc_d,
+        "lb_halted": lb_h, "lb_moving": lb_m, "lb_down_occ": lb_d,
+        "ub_halted": ub_h, "ub_moving": ub_m, "ub_down_occ": ub_d,
+        "lane_lengths": lengths, "y_halted": y_h, "y_moving": y_m, "y_q_eff": y_q, "y_down_occ": y_d,
+        "epoch_sec": epochs, "seed_ids": seed_ids, "scenario_ids": scen_ids, "domain_ids": dom_ids,
+    }
+
+
+def test_data_vs_result_dir_separation_and_hygiene(tmp_path: Path) -> None:
+    d_dir = tmp_path / "data"
+    r_dir = tmp_path / "results"
+    assert validate_data_and_result_dirs(d_dir, r_dir) == (d_dir.resolve(), r_dir.resolve())
+
+    with pytest.raises(ValueError, match="separate"):
+        validate_data_and_result_dirs(r_dir, r_dir)
+    with pytest.raises(ValueError, match="nested"):
+        validate_data_and_result_dirs(r_dir / "nested_data", r_dir)
+
+    (r_dir / "summary.json").write_text('{"ok": true}\n', encoding="utf-8")
+    assert audit_result_dir_hygiene(r_dir)["file_count"] == 1
+
+    bad_npz = r_dir / "leaked.npz"
+    bad_npz.write_bytes(b"NPZ")
+    with pytest.raises(RuntimeError, match="SERVER-DATA-ONLY VIOLATION"):
+        audit_result_dir_hygiene(r_dir)
+    bad_npz.unlink()
+
+    bad_pkl = r_dir / "leaked.pkl"
+    bad_pkl.write_bytes(b"PKL")
+    with pytest.raises(RuntimeError, match="SERVER-DATA-ONLY VIOLATION"):
+        audit_result_dir_hygiene(r_dir)
+    bad_pkl.unlink()
+
+
+def test_stage0_virgin_seed_leak_guard(tmp_path: Path) -> None:
+    assert validate_stage0_seeds(DEV_SEEDS) == DEV_SEEDS
+    for bad in ([920101], [930101], [7077, 920101], [5057]):
+        with pytest.raises(ValueError):
+            validate_stage0_seeds(bad)
+
+    with pytest.raises(ValueError, match="VIRGIN-SEED LEAK"):
+        run_stage0_dev_diagnostic(
+            data_dir=tmp_path / "data",
+            result_dir=tmp_path / "results",
+            seeds=(920101, 920102),
+        )
+
+
+def test_stats_audit_exact_sign_flip_holm_and_bootstrap() -> None:
+    adj = holm_bonferroni([0.04, 0.01, 0.03, 0.005])
+    np.testing.assert_allclose(adj, [0.06, 0.03, 0.06, 0.02], atol=1e-12)
+
+    # 2 independent panels (n1=4, n2=3 -> 2^7 = 128 exact flips).
+    # All entries strictly negative -> only all-(+1) and all-(-1) achieve max |sum|: p = 2/128.
+    b1 = np.array([[-2.0, -4.0], [-3.0, -5.0], [-1.5, -3.5], [-2.5, -4.5]])
+    b2 = np.array([[-1.0, -2.0], [-2.0, -3.0], [-1.5, -2.5]])
+    means, ci, raw_p = paired_block_sign_flip_and_bootstrap([b1, b2], n_bootstrap=10_000, rng_seed=20261119)
+    np.testing.assert_allclose(means, b1.mean(axis=0) + b2.mean(axis=0), atol=1e-12)
+    np.testing.assert_allclose(raw_p, [2.0 / 128.0, 2.0 / 128.0], atol=1e-12)
+    assert np.all(ci[:, 0] <= means) and np.all(means <= ci[:, 1])
+
+    # Determinism check
+    _, ci2, _ = paired_block_sign_flip_and_bootstrap([b1, b2], n_bootstrap=10_000, rng_seed=20261119)
+    np.testing.assert_allclose(ci, ci2, atol=1e-12)
+
+    # Full 3-city paired audit + report rendering
+    rows = []
+    for fam, seeds in (("la", (920101, 920102, 920103)), ("jinan", (920101, 920102, 920103)), ("saltlake", (930101, 930102, 930103))):
+        for s in seeds:
+            rows.append({"family": fam, "scenario": f"{fam}_s", "seed": s, "policy": "cand", "mean_waiting_sec": 30.0 + (s % 5), "system_vehicle_hours": 60.0 + (s % 5), "completion_ratio": 0.98})
+            rows.append({"family": fam, "scenario": f"{fam}_s", "seed": s, "policy": "base_a", "mean_waiting_sec": 40.0 + (s % 5), "system_vehicle_hours": 75.0 + (s % 5), "completion_ratio": 0.95})
+            rows.append({"family": fam, "scenario": f"{fam}_s", "seed": s, "policy": "base_b", "mean_waiting_sec": 35.0 + (s % 5), "system_vehicle_hours": 68.0 + (s % 5), "completion_ratio": 0.96})
+
+    tables = build_city_summary_tables(rows)
+    audit = paired_three_city_audit(rows, candidate_policy="cand", comparator_policies=("base_a", "base_b"))
+    assert audit["comparisons"]["base_a"]["mean_waiting_sec"]["mean_diff"] == pytest.approx(-10.0)
+    assert audit["comparisons"]["base_a"]["mean_waiting_sec"]["raw_p"] == pytest.approx(2.0 / 64.0)
+    assert audit["comparisons"]["base_a"]["mean_waiting_sec"]["holm_p"] >= audit["comparisons"]["base_a"]["mean_waiting_sec"]["raw_p"]
+    md = render_version_report_md(title="Test Report", metadata={"split": "unit"}, city_tables=tables, paired_audits={"cand": audit})
+    assert "## 3-City Equal-Weight Closed-Loop Summary" in md and "`base_a`" in md
+
+
+def test_synthetic_fit_adapt_and_mock_eval_end_to_end(tmp_path: Path) -> None:
+    d_dir = tmp_path / "server_data"
+    r_dir = tmp_path / "compact_results"
+    ds_dir = d_dir / "datasets"
+    ds_dir.mkdir(parents=True, exist_ok=True)
+
+    src_ds = _make_synthetic_dataset(n_rows=360, domains=("hangzhou", "cologne", "atlanta"), seeds=(2027, 3037), rng_seed=11)
+    np.savez_compressed(ds_dir / "source_passive_p10.npz", **src_ds)
+    for idx, fam in enumerate(TARGET_FAMILIES):
+        t_ds = _make_synthetic_dataset(n_rows=240, domains=(fam,), seeds=ADAPT_SEEDS, rng_seed=101 + idx, bias_shift=0.8)
+        np.savez_compressed(ds_dir / f"target_adapt_{fam}_p10_d-1.npz", **t_ds)
+        assert slice_dataset_by_budget_minutes(t_ds, 15)["y_halted"].shape[0] < slice_dataset_by_budget_minutes(t_ds, 60)["y_halted"].shape[0]
+
+    fit_summary = run_fit_models(data_dir=d_dir, result_dir=r_dir, p_cv=0.10, adapt_draw_index=-1)
+    assert set(fit_summary["by_family"]) == set(TARGET_FAMILIES)
+    m_dir = d_dir / "models" / "p10_d-1"
+    for expected in ("cfcmt_lq_b0.pkl", "dense_h2o_lq_b0.pkl", "source_placebo_lq_b0.pkl", "cfcmt_lq_fs15m_la.pkl", "cfcmt_lq_fs30m_la.pkl", "cfcmt_lq_fs60m_la.pkl", "target_only_lq_fs30m_la.pkl"):
+        assert (m_dir / expected).is_file()
+
+    # Create dummy target .sumocfg paths matching scenario_registry
+    staged = tmp_path / "staged"
+    ext = tmp_path / "ext"
+    for scen in ("la_1x4", "jinan_3x4_real", "jinan_3x4_real_2000", "jinan_3x4_real_2500"):
+        p = staged / scen / f"{scen}.sumocfg"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("<configuration/>\n", encoding="utf-8")
+    for scen in ("saltlake_400s_peak", "saltlake_state_peak"):
+        p = ext / scen / f"{scen}.sumocfg"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("<configuration/>\n", encoding="utf-8")
+
+    law_json = tmp_path / "stage0_law.json"
+    law_json.write_text(json.dumps({"recommended_universal_sagp_config": {"law": "spillback_gp", "spillback_threshold": 40.0, "spillback_gamma": 0.60}}), encoding="utf-8")
+    assert load_control_law_config(law_json).spillback_gamma == pytest.approx(0.60)
+
+    eval_summary = run_eval_closed_loop(
+        data_dir=d_dir, result_dir=r_dir, staged_scenarios_dir=staged, ext_targets_dir=ext,
+        eval_split="dev", p_cv=0.10, workers=1, control_law_json=law_json, enable_resume=True,
+        worker_fn=_mock_eval_worker,
+    )
+    assert set(eval_summary["city_tables"]["equal_weight_3city"]) == set(CLOSED_LOOP_POLICIES)
+    assert "cfcmt_lq_fs30m_sagp" in eval_summary["paired_audits"]
+    assert (r_dir / "offline_model_audit.json").is_file()
+    assert (r_dir / "closed_loop_summary.json").is_file()
+    assert (r_dir / "version_report.md").is_file()
+
+    hygiene = audit_result_dir_hygiene(r_dir)
+    assert hygiene["total_bytes"] < 500 * 1024
+    assert all(not f.endswith((".npz", ".pkl")) for f in hygiene["files"])

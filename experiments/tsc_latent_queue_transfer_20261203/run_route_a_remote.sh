@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+MODE=${1:-daemon_wait}
+STAGE=${2:-all_pilot}
+DATA_DIR=${3:-/home/erzhu419/scheduleurm_work/CFCMT_route_a_latent_queue_20261203/data}
+RESULT_DIR=${4:-/home/erzhu419/scheduleurm_work/CFCMT_route_a_latent_queue_20261203/results}
+WORKERS=${5:-12}
+EVAL_SPLIT=${6:-dev}
+P_CV=${7:-0.10}
+CONTROL_LAW_JSON=${8:-}
+
+mkdir -p "$DATA_DIR/logs" "$RESULT_DIR"
+
+if [[ "$MODE" == "daemon_wait" ]]; then
+    LOG="$DATA_DIR/logs/route_a_${STAGE}_${EVAL_SPLIT}.log"
+    rm -f "$LOG"
+    nohup bash "$0" inner "$STAGE" "$DATA_DIR" "$RESULT_DIR" "$WORKERS" "$EVAL_SPLIT" "$P_CV" "$CONTROL_LAW_JSON" > "$LOG" 2>&1 < /dev/null &
+    PID=$!
+    echo "STARTED_PID=$PID LOG=$LOG DATA_DIR=$DATA_DIR RESULT_DIR=$RESULT_DIR"
+    sleep 1
+    tail --pid="$PID" -n +1 -f "$LOG"
+    exit 0
+fi
+
+SCRIPT_REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+CODE_ROOT="${CODE_ROOT:-$SCRIPT_REPO_ROOT}"
+REF_ROOT="/home/erzhu419/scheduleurm_work/CFCMT_V93_exact_reference_20261031"
+PILOT_ROOT="/home/erzhu419/scheduleurm_work/CFCMT_partial_cv_pilot_20261118"
+
+export PYTHONPATH="${CODE_ROOT}:${REF_ROOT}/runtime"
+export LD_LIBRARY_PATH="${REF_ROOT}/python/lib"
+export SUMO_HOME="${REF_ROOT}/runtime/sumo"
+export PATH="${REF_ROOT}/runtime/bin:/usr/bin:/bin"
+export PYTHONNOUSERSITE=1
+export OMP_NUM_THREADS=1
+export OPENBLAS_NUM_THREADS=1
+export MKL_NUM_THREADS=1
+export CFCMT_SUMO_SCRATCH_DIR=/dev/shm
+export TMPDIR=/dev/shm
+
+PY="${REF_ROOT}/python/bin/python3.10"
+STAGED="${PILOT_ROOT}/phase0/staged_scenarios"
+SOURCES="${PILOT_ROOT}/source_scenarios"
+EXT="${PILOT_ROOT}/ext_targets"
+
+if [[ "$STAGE" == "stage0_dev" ]]; then
+    exec "$PY" -m experiments.tsc_latent_queue_transfer_20261203.stage0_dev_diagnostic \
+        --data-dir "$DATA_DIR" \
+        --result-dir "$RESULT_DIR" \
+        --staged-scenarios-dir "$STAGED" \
+        --ext-targets-dir "$EXT" \
+        --p-cv "$P_CV" \
+        --workers "$WORKERS" \
+        --enable-resume
+fi
+
+EXTRA_ARGS=()
+if [[ -n "$CONTROL_LAW_JSON" ]]; then
+    EXTRA_ARGS+=(--control-law-json "$CONTROL_LAW_JSON")
+fi
+
+exec "$PY" -m experiments.tsc_latent_queue_transfer_20261203.route_a_pipeline \
+    --stage "$STAGE" \
+    --data-dir "$DATA_DIR" \
+    --result-dir "$RESULT_DIR" \
+    --staged-scenarios-dir "$STAGED" \
+    --source-scenarios-dir "$SOURCES" \
+    --ext-targets-dir "$EXT" \
+    --workers "$WORKERS" \
+    --eval-split "$EVAL_SPLIT" \
+    --p-cv "$P_CV" \
+    --enable-resume \
+    "${EXTRA_ARGS[@]}"

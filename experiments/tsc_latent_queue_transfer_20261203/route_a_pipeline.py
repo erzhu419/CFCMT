@@ -1,0 +1,577 @@
+"""Route-A CFCMT-LQ end-to-end pipeline (collect, fit/adapt, closed-loop eval).
+
+Strict Server-Data-Only Rule:
+- ALL `.npz` trajectory datasets, `.pkl` models, and resume checkpoints stay strictly inside `--data-dir`.
+- `--result-dir` receives ONLY compact `< 500 KB` JSON manifests/audits and `version_report.md`.
+"""
+
+from __future__ import annotations
+
+import os
+
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+
+import argparse
+from concurrent.futures import ProcessPoolExecutor, as_completed
+import copy
+from dataclasses import asdict
+import json
+import math
+from pathlib import Path
+import pickle
+import tempfile
+from typing import Any, Mapping, Sequence
+
+import numpy as np
+
+from experiments.tsc_latent_queue_transfer_20261203.cfcmt_lq_model import (
+    AnalyticalPressureConfig,
+    DenseH2OLatentQueueEstimator,
+    FactoredLatentQueueEstimator,
+    SourcePlaceboLatentQueueEstimator,
+    TargetOnlyLatentQueueEstimator,
+    compute_physics_baseline_estimates,
+    select_phase_from_lane_estimates,
+)
+from experiments.tsc_latent_queue_transfer_20261203.lane_features import (
+    LaneFeatureBundle,
+    extract_lane_mechanism_features,
+    reconstruct_effective_lane_demand,
+)
+from experiments.tsc_latent_queue_transfer_20261203.scenario_registry import (
+    DEFAULT_EXT_TARGETS_DIR,
+    DEFAULT_ROUTE_A_DATA_DIR,
+    DEFAULT_ROUTE_A_RESULT_DIR,
+    DEFAULT_SOURCE_SCENARIOS_DIR,
+    DEFAULT_STAGED_SCENARIOS_DIR,
+    SCENARIO_TO_TARGET_FAMILY,
+    SOURCE_SCENARIO_DOMAINS,
+    SOURCE_SEEDS,
+    TARGET_FAMILIES,
+    audit_result_dir_hygiene,
+    resolve_adaptation_seeds,
+    resolve_source_scenarios,
+    resolve_target_scenarios,
+    target_eval_seeds_for_split,
+    validate_data_and_result_dirs,
+)
+from experiments.tsc_latent_queue_transfer_20261203.stage0_dev_diagnostic import (
+    CONTROL_INTERVAL_SEC,
+    DURATION_SEC,
+    UNIVERSAL_LAW_SPECS,
+    WARMUP_SEC,
+    _compute_partial_cv_down_q,
+    _query_ground_truth_lane_arrays,
+)
+from experiments.tsc_latent_queue_transfer_20261203.stats_audit import (
+    build_city_summary_tables,
+    paired_three_city_audit,
+    render_version_report_md,
+)
+
+CLOSED_LOOP_POLICIES: tuple[str, ...] = (
+    "oracle_gp",
+    "oracle_sagp",
+    "cons_gp",
+    "maxred_cons_gp",
+    "cons_sagp",
+    "cfcmt_lq_b0_gp",
+    "cfcmt_lq_b0_sagp",
+    "cfcmt_lq_fs30m_gp",
+    "cfcmt_lq_fs30m_sagp",
+    "cfcmt_lq_fs60m_sagp",
+    "dense_h2o_lq_b0_sagp",
+    "target_only_lq_fs30m_sagp",
+    "source_placebo_lq_b0_sagp",
+)
+FEW_SHOT_BUDGETS_MIN: tuple[int, ...] = (15, 30, 60)
+NPZ_ARRAY_KEYS: tuple[str, ...] = (
+    "X_halted", "X_moving", "X_down_occ", "X_dense",
+    "anchor_halted", "anchor_moving", "anchor_down_occ",
+    "lb_halted", "lb_moving", "lb_down_occ",
+    "ub_halted", "ub_moving", "ub_down_occ",
+    "lane_lengths", "y_halted", "y_moving", "y_q_eff", "y_down_occ",
+    "epoch_sec", "seed_ids", "scenario_ids", "domain_ids",
+)
+
+
+def _p_tag(p_cv: float) -> str:
+    return f"p{int(round(float(p_cv) * 100))}"
+
+
+def load_control_law_config(control_law_json: Path | None) -> AnalyticalPressureConfig:
+    """Resolve universal SAGP control law from JSON (raw config or Stage-0 summary)."""
+    if control_law_json is None:
+        return UNIVERSAL_LAW_SPECS["sagp_light"]
+    raw = json.loads(Path(control_law_json).read_text(encoding="utf-8"))
+    cfg_dict = raw.get("recommended_universal_sagp_config", raw)
+    allowed = {k: cfg_dict[k] for k in AnalyticalPressureConfig.__dataclass_fields__ if k in cfg_dict}
+    return AnalyticalPressureConfig(**allowed)
+
+
+def _concat_npz_files(npz_paths: Sequence[Path], out_path: Path) -> int:
+    buckets: dict[str, list[np.ndarray]] = {k: [] for k in NPZ_ARRAY_KEYS}
+    for p in npz_paths:
+        with np.load(p, allow_pickle=False) as d:
+            for k in NPZ_ARRAY_KEYS:
+                buckets[k].append(d[k])
+    merged = {k: np.concatenate(v, axis=0) for k, v in buckets.items() if v}
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(out_path, **merged)
+    return int(merged["y_halted"].shape[0]) if "y_halted" in merged else 0
+
+
+def slice_dataset_by_budget_minutes(dataset: Mapping[str, np.ndarray], budget_min: int) -> dict[str, np.ndarray]:
+    """Slice passive target dataset equally across adapt seeds for exact `budget_min` minutes."""
+    epochs = np.asarray(dataset["epoch_sec"], dtype=np.float64)
+    seeds = np.asarray(dataset["seed_ids"])
+    n_seeds = max(len(np.unique(seeds)), 1)
+    cutoff = WARMUP_SEC + (float(budget_min) * 60.0) / float(n_seeds)
+    mask = epochs < cutoff - 1e-9
+    if not np.any(mask):
+        mask = np.ones(epochs.shape[0], dtype=bool)
+    return {k: np.asarray(v)[mask] for k, v in dataset.items()}
+
+
+def _dataset_to_bundle(ds: Mapping[str, np.ndarray]) -> LaneFeatureBundle:
+    n = int(np.asarray(ds["X_halted"]).shape[0])
+    return LaneFeatureBundle(
+        lane_ids=tuple(f"l{i}" for i in range(n)),
+        X_halted=np.asarray(ds["X_halted"], dtype=np.float64),
+        X_moving=np.asarray(ds["X_moving"], dtype=np.float64),
+        X_down_occ=np.asarray(ds["X_down_occ"], dtype=np.float64),
+        X_dense=np.asarray(ds["X_dense"], dtype=np.float64),
+        anchors={m: np.asarray(ds[f"anchor_{m}"], dtype=np.float64) for m in ("halted", "moving", "down_occ")},
+        lower_bounds={m: np.asarray(ds[f"lb_{m}"], dtype=np.float64) for m in ("halted", "moving", "down_occ")},
+        upper_bounds={m: np.asarray(ds[f"ub_{m}"], dtype=np.float64) for m in ("halted", "moving", "down_occ")},
+        lane_lengths=np.asarray(ds["lane_lengths"], dtype=np.float64),
+    )
+
+
+def _offline_error_metrics(pred_map: Mapping[str, np.ndarray], ds: Mapping[str, np.ndarray]) -> dict[str, float]:
+    out: dict[str, float] = {}
+    for k in ("halted", "moving", "q_eff", "down_occ"):
+        diff = np.asarray(pred_map[k], dtype=np.float64) - np.asarray(ds[f"y_{k}"], dtype=np.float64)
+        out[f"{k}_rmse"] = round(float(np.sqrt(np.mean(diff * diff))), 4)
+        out[f"{k}_mae"] = round(float(np.mean(np.abs(diff))), 4)
+    return out
+
+
+def collect_passive_rollout_worker(task: dict[str, Any]) -> dict[str, Any]:
+    """Zero-branch passive trajectory collector (`state_restores = 0`, 80/20 Cons-GP/Shockwave-GP)."""
+    from cf_h2o.sumo_runtime import load_libsumo
+    from cf_h2o.eval.traffic_signal_resco_phase_benchmark import _start_sumo, _tls_phase_infos
+    from cf_h2o.traffic_signal.safe_phase_controller import build_safe_phase_executors
+    from experiments.tsc_partial_cv_pilot_20261118.cfcmt_cv_model import build_1hop_tls_neighbors
+    from experiments.tsc_partial_cv_pilot_20261118.cv_sensor import (
+        PartialCvObserver,
+        select_observed_pressure_phase,
+    )
+
+    scenario, domain, seed = str(task["scenario"]), str(task["domain"]), int(task["seed"])
+    p_cv, out_npz = float(task["p_cv"]), Path(task["out_npz"])
+    rng = np.random.default_rng(seed * 1009 + sum(ord(c) for c in scenario))
+    sumo_api = load_libsumo()
+    rec: dict[str, list[np.ndarray]] = {k: [] for k in NPZ_ARRAY_KEYS}
+
+    with tempfile.TemporaryDirectory(prefix="cfcmt_lq_collect_") as tmp_dir:
+        _start_sumo(sumo_api, Path(task["sumocfg"]), seed, tripinfo_output=Path(tmp_dir) / "trip.xml")
+        try:
+            infos = _tls_phase_infos(sumo_api)
+            up_nb, down_nb, _ = build_1hop_tls_neighbors(infos)
+            executors = build_safe_phase_executors(sumo_api, infos)
+            observer = PartialCvObserver(sumo_api=sumo_api, infos=infos, seed=seed, p_cv=p_cv)
+            observer.observe_step(sumo_api, dt_sec=1.0)
+            begin_t = float(sumo_api.simulation.getTime())
+            end_t = begin_t + DURATION_SEC
+
+            while float(sumo_api.simulation.getTime()) < end_t:
+                now_t = float(sumo_api.simulation.getTime())
+                elapsed = now_t - begin_t
+                if WARMUP_SEC - 1e-9 <= elapsed < DURATION_SEC - 1e-9:
+                    b = extract_lane_mechanism_features(infos=infos, observer=observer, up_nb=up_nb, down_nb=down_nb)
+                    y_map, _, _, _ = _query_ground_truth_lane_arrays(sumo_api, b.lane_ids, observer.in_to_out_lanes)
+                    n_l = len(b.lane_ids)
+                    rec["X_halted"].append(b.X_halted.astype(np.float32))
+                    rec["X_moving"].append(b.X_moving.astype(np.float32))
+                    rec["X_down_occ"].append(b.X_down_occ.astype(np.float32))
+                    rec["X_dense"].append(b.X_dense.astype(np.float32))
+                    for m in ("halted", "moving", "down_occ"):
+                        rec[f"anchor_{m}"].append(b.anchors[m].astype(np.float32))
+                        rec[f"lb_{m}"].append(b.lower_bounds[m].astype(np.float32))
+                        rec[f"ub_{m}"].append(b.upper_bounds[m].astype(np.float32))
+                        rec[f"y_{m}"].append(y_map[m].astype(np.float32))
+                    rec["y_q_eff"].append(y_map["q_eff"].astype(np.float32))
+                    rec["lane_lengths"].append(b.lane_lengths.astype(np.float32))
+                    rec["epoch_sec"].append(np.full(n_l, elapsed, dtype=np.float32))
+                    rec["seed_ids"].append(np.full(n_l, seed, dtype=np.int32))
+                    rec["scenario_ids"].append(np.full(n_l, scenario))
+                    rec["domain_ids"].append(np.full(n_l, domain))
+
+                mode = "conservation_gp" if rng.random() < 0.80 else "shockwave_gp"
+                for tls_id in sorted(infos):
+                    act = select_observed_pressure_phase(info=infos[tls_id], executor=executors[tls_id], observer=observer, mode=mode)
+                    executors[tls_id].request(act)
+
+                steps = min(CONTROL_INTERVAL_SEC, max(int(math.ceil(end_t - now_t)), 0))
+                for _ in range(steps):
+                    t0 = float(sumo_api.simulation.getTime())
+                    sumo_api.simulation.step()
+                    dt = max(float(sumo_api.simulation.getTime()) - t0, 0.0)
+                    for ex in executors.values():
+                        ex.advance(dt)
+                    observer.observe_step(sumo_api, dt_sec=max(dt, 1.0))
+        finally:
+            try:
+                sumo_api.close()
+            except Exception:
+                pass
+
+    merged = {k: np.concatenate(v, axis=0) for k, v in rec.items()}
+    out_npz.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(out_npz, **merged)
+    return {"scenario": scenario, "domain": domain, "seed": seed, "n_rows": int(merged["y_halted"].shape[0]), "state_restores": 0}
+
+
+def eval_closed_loop_cell_worker(task: dict[str, Any]) -> dict[str, Any]:
+    """Evaluate a single closed-loop `(scenario, seed, policy)` cell with safe phase executors."""
+    from cf_h2o.sumo_runtime import load_libsumo
+    from cf_h2o.eval.traffic_signal_resco_cfcmt_benchmark import _parse_tripinfo_metrics
+    from cf_h2o.eval.traffic_signal_resco_phase_benchmark import (
+        _controlled_lane_set,
+        _start_sumo,
+        _tls_phase_infos,
+    )
+    from cf_h2o.eval.traffic_signal_resco_cfcmt_v3 import _collision_incident_key
+    from cf_h2o.traffic_signal.safe_phase_controller import (
+        aggregate_phase_audits,
+        build_safe_phase_executors,
+    )
+    from experiments.tsc_partial_cv_pilot_20261118.cfcmt_cv_model import build_1hop_tls_neighbors
+    from experiments.tsc_partial_cv_pilot_20261118.cv_sensor import PartialCvObserver
+
+    policy, seed, p_cv = str(task["policy"]), int(task["seed"]), float(task["p_cv"])
+    cfg = AnalyticalPressureConfig(**task["pressure_cfg"])
+    model = None
+    if task.get("model_path"):
+        with open(task["model_path"], "rb") as fh:
+            model = pickle.load(fh)
+
+    sumo_api = load_libsumo()
+    with tempfile.TemporaryDirectory(prefix="cfcmt_lq_eval_") as tmp_dir:
+        tripinfo = Path(tmp_dir) / "tripinfo.xml"
+        _start_sumo(sumo_api, Path(task["sumocfg"]), seed, tripinfo_output=tripinfo)
+        departed = arrived = starting_teleports = spill_steps = total_steps = 0
+        active_c: list[float] = []
+        pending_c: list[float] = []
+        col_keys: set[tuple[str, str, str, str]] = set()
+        try:
+            infos = _tls_phase_infos(sumo_api)
+            lanes = _controlled_lane_set(infos)
+            up_nb, down_nb, _ = build_1hop_tls_neighbors(infos)
+            executors = build_safe_phase_executors(sumo_api, infos)
+            observer = PartialCvObserver(sumo_api=sumo_api, infos=infos, seed=seed, p_cv=1.0 if policy.startswith("oracle_") else p_cv)
+            observer.observe_step(sumo_api, dt_sec=1.0)
+            begin_t = float(sumo_api.simulation.getTime())
+            end_t = begin_t + DURATION_SEC
+
+            while float(sumo_api.simulation.getTime()) < end_t:
+                now_t = float(sumo_api.simulation.getTime())
+                if policy.startswith("oracle_"):
+                    _, lane_q, lane_docc, lane_dq = _query_ground_truth_lane_arrays(sumo_api, observer.incoming_lanes, observer.in_to_out_lanes)
+                else:
+                    b = extract_lane_mechanism_features(infos=infos, observer=observer, up_nb=up_nb, down_nb=down_nb)
+                    pred = compute_physics_baseline_estimates(b, observer) if model is None else model.predict(b)
+                    lane_q, lane_docc = pred.to_q_eff_map(), pred.to_down_occ_map()
+                    lane_dq = _compute_partial_cv_down_q(b.lane_ids, lane_q, observer)
+                for tls_id in sorted(infos):
+                    act = select_phase_from_lane_estimates(
+                        info=infos[tls_id], executor=executors[tls_id], observer=observer,
+                        lane_q_eff=lane_q, lane_down_occ=lane_docc, lane_down_q=lane_dq, config=cfg,
+                    )
+                    executors[tls_id].request(act)
+                steps = min(CONTROL_INTERVAL_SEC, max(int(math.ceil(end_t - now_t)), 0))
+                for _ in range(steps):
+                    t0 = float(sumo_api.simulation.getTime())
+                    sumo_api.simulation.step()
+                    t1 = float(sumo_api.simulation.getTime())
+                    dt = max(t1 - t0, 0.0)
+                    for ex in executors.values():
+                        ex.advance(dt)
+                    observer.observe_step(sumo_api, dt_sec=max(dt, 1.0))
+                    departed += int(sumo_api.simulation.getDepartedNumber())
+                    arrived += int(sumo_api.simulation.getArrivedNumber())
+                    starting_teleports += int(sumo_api.simulation.getStartingTeleportNumber())
+                    col_keys.update(_collision_incident_key(c) for c in sumo_api.simulation.getCollisions())
+                    if t1 >= begin_t + WARMUP_SEC:
+                        active_c.append(float(sumo_api.vehicle.getIDCount()))
+                        pending_c.append(float(len(sumo_api.simulation.getPendingVehicles())))
+                        for l in lanes:
+                            total_steps += 1
+                            if float(sumo_api.lane.getLastStepOccupancy(l)) >= 40.0:
+                                spill_steps += 1
+            demand_pop = departed + int(len(sumo_api.simulation.getPendingVehicles()))
+            audit = aggregate_phase_audits(executors)
+        finally:
+            try:
+                sumo_api.close()
+            except Exception:
+                pass
+        trip = _parse_tripinfo_metrics(tripinfo)
+
+    return {
+        "family": str(task["family"]), "scenario": str(task["scenario"]), "seed": seed, "policy": policy,
+        "mean_waiting_sec": round(float(trip["mean_tripinfo_waiting_time"]), 4),
+        "system_vehicle_hours": round(float(sum(a + p for a, p in zip(active_c, pending_c))) / 3600.0, 4),
+        "completion_ratio": round(float(arrived / max(demand_pop, 1)), 4),
+        "switch_count": int(audit.get("switches", 0)),
+        "spillback_occ40_frac": round(float(spill_steps / max(total_steps, 1)), 5),
+        "collision_incidents": int(len(col_keys)), "starting_teleports": int(starting_teleports),
+    }
+
+
+def _run_collection_stage(
+    *, stage: str, tasks: list[dict[str, Any]], merge_groups: Mapping[str, list[Path]],
+    result_dir: Path, workers: int, enable_resume: bool, manifest_meta: Mapping[str, Any],
+    worker_fn: Any = collect_passive_rollout_worker,
+) -> dict[str, Any]:
+    pending, rows = [], []
+    for t in tasks:
+        p = Path(t["out_npz"])
+        if enable_resume and p.is_file():
+            with np.load(p, allow_pickle=False) as d:
+                rows.append({"scenario": t["scenario"], "domain": t["domain"], "seed": t["seed"], "n_rows": int(d["y_halted"].shape[0]), "state_restores": 0})
+        else:
+            pending.append(t)
+    total, done = len(tasks), len(rows)
+    print(f"SCHEDULEURM_PROGRESS stage={stage} done={done}/{total} pct={100.0 * done / max(total, 1):.1f}", flush=True)
+    if pending:
+        with ProcessPoolExecutor(max_workers=max(1, int(workers))) as pool:
+            futs = [pool.submit(worker_fn, t) for t in pending]
+            for fut in as_completed(futs):
+                rec = fut.result()
+                rows.append(rec)
+                done += 1
+                print(f"SCHEDULEURM_PROGRESS stage={stage} done={done}/{total} pct={100.0 * done / max(total, 1):.1f} cell={rec['scenario']}:s{rec['seed']}", flush=True)
+    merged_counts = {lbl: _concat_npz_files(paths, Path(lbl)) for lbl, paths in merge_groups.items()}
+    manifest = {**manifest_meta, "stage": stage, "state_restores": 0, "total_rollouts": len(rows), "total_rows": sum(r["n_rows"] for r in rows), "merged_dataset_rows": merged_counts, "rollouts": sorted(rows, key=lambda x: (str(x["scenario"]), int(x["seed"])))}
+    (result_dir / f"{stage}_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    audit_result_dir_hygiene(result_dir)
+    return manifest
+
+
+def run_fit_models(*, data_dir: Path, result_dir: Path, p_cv: float = 0.10, adapt_draw_index: int = -1, random_state: int = 42) -> dict[str, Any]:
+    """Train zero-shot, few-shot (15m/30m/60m), and matched baselines; save `.pkl` strictly in `--data-dir`."""
+    d_dir, r_dir = validate_data_and_result_dirs(data_dir, result_dir)
+    ptag = _p_tag(p_cv)
+    ds_dir = d_dir / "datasets"
+    m_dir = d_dir / "models" / f"{ptag}_d{adapt_draw_index}"
+    m_dir.mkdir(parents=True, exist_ok=True)
+
+    with np.load(ds_dir / f"source_passive_{ptag}.npz", allow_pickle=False) as s_npz:
+        src_ds = {k: s_npz[k] for k in s_npz.files}
+
+    cfcmt_b0 = FactoredLatentQueueEstimator().fit(src_ds, random_state=random_state)
+    dense_b0 = DenseH2OLatentQueueEstimator().fit(src_ds, random_state=random_state)
+    placebo_b0 = SourcePlaceboLatentQueueEstimator().fit(src_ds, random_state=random_state)
+
+    for name, obj in (("cfcmt_lq_b0", cfcmt_b0), ("dense_h2o_lq_b0", dense_b0), ("source_placebo_lq_b0", placebo_b0)):
+        with open(m_dir / f"{name}.pkl", "wb") as fh:
+            pickle.dump(obj, fh)
+
+    by_family: dict[str, dict[str, Any]] = {}
+    adapt_diagnostics: dict[str, dict[str, Any]] = {}
+    for fam in TARGET_FAMILIES:
+        t_path = ds_dir / f"target_adapt_{fam}_{ptag}_d{adapt_draw_index}.npz"
+        if not t_path.is_file():
+            continue
+        with np.load(t_path, allow_pickle=False) as t_npz:
+            t_full = {k: t_npz[k] for k in t_npz.files}
+        epochs = np.asarray(t_full["epoch_sec"], dtype=np.float64)
+        eval_mask = epochs >= WARMUP_SEC + 1800.0
+        t_eval = {k: v[eval_mask] for k, v in t_full.items()} if np.any(eval_mask) else t_full
+        eval_bundle = _dataset_to_bundle(t_eval)
+        anc_q = reconstruct_effective_lane_demand(eval_bundle.anchors["halted"], eval_bundle.anchors["moving"], eval_bundle.lane_lengths)
+
+        fam_audit: dict[str, Any] = {
+            "physics_anchor": _offline_error_metrics({**eval_bundle.anchors, "q_eff": anc_q}, t_eval),
+        }
+        fam_adapt: dict[str, Any] = {}
+        for mname, mobj in (("cfcmt_lq_b0", cfcmt_b0), ("dense_h2o_lq_b0", dense_b0), ("source_placebo_lq_b0", placebo_b0)):
+            p = mobj.predict(eval_bundle)
+            fam_audit[mname] = _offline_error_metrics({"halted": p.n_halted, "moving": p.n_moving, "q_eff": p.q_eff, "down_occ": p.down_occ}, t_eval)
+
+        for bmin in FEW_SHOT_BUDGETS_MIN:
+            t_slice = slice_dataset_by_budget_minutes(t_full, bmin)
+            adapted = copy.deepcopy(cfcmt_b0)
+            fam_adapt[f"fs{bmin}m"] = adapted.adapt_few_shot(t_slice, group_ids=t_slice["seed_ids"])
+            with open(m_dir / f"cfcmt_lq_fs{bmin}m_{fam}.pkl", "wb") as fh:
+                pickle.dump(adapted, fh)
+            p = adapted.predict(eval_bundle)
+            fam_audit[f"cfcmt_lq_fs{bmin}m"] = _offline_error_metrics({"halted": p.n_halted, "moving": p.n_moving, "q_eff": p.q_eff, "down_occ": p.down_occ}, t_eval)
+
+        t_slice_30 = slice_dataset_by_budget_minutes(t_full, 30)
+        to_model = TargetOnlyLatentQueueEstimator().fit(t_slice_30, random_state=random_state)
+        with open(m_dir / f"target_only_lq_fs30m_{fam}.pkl", "wb") as fh:
+            pickle.dump(to_model, fh)
+        p_to = to_model.predict(eval_bundle)
+        fam_audit["target_only_lq_fs30m"] = _offline_error_metrics({"halted": p_to.n_halted, "moving": p_to.n_moving, "q_eff": p_to.q_eff, "down_occ": p_to.down_occ}, t_eval)
+
+        by_family[fam] = fam_audit
+        adapt_diagnostics[fam] = fam_adapt
+        print(f"SCHEDULEURM_PROGRESS stage=fit_models family={fam} status=done", flush=True)
+
+    summary = {"stage": "fit_models", "p_cv": float(p_cv), "adapt_draw_index": int(adapt_draw_index), "source_rows": int(src_ds["y_halted"].shape[0]), "by_family": by_family, "adapt_diagnostics": adapt_diagnostics}
+    (r_dir / "offline_model_audit.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    audit_result_dir_hygiene(r_dir)
+    return summary
+
+
+def _policy_spec(policy: str, family: str, models_dir: Path, sagp_cfg: AnalyticalPressureConfig) -> tuple[AnalyticalPressureConfig, Path | None]:
+    gp_cfg = AnalyticalPressureConfig(law="exact_gp", down_occ_weight=0.02, use_maxred=False)
+    maxred_cfg = AnalyticalPressureConfig(law="exact_gp", down_occ_weight=0.02, use_maxred=True)
+    cfg = maxred_cfg if policy == "maxred_cons_gp" else (sagp_cfg if policy.endswith("_sagp") else gp_cfg)
+    mapping = {
+        "cfcmt_lq_b0_gp": "cfcmt_lq_b0.pkl", "cfcmt_lq_b0_sagp": "cfcmt_lq_b0.pkl",
+        "cfcmt_lq_fs30m_gp": f"cfcmt_lq_fs30m_{family}.pkl", "cfcmt_lq_fs30m_sagp": f"cfcmt_lq_fs30m_{family}.pkl",
+        "cfcmt_lq_fs60m_sagp": f"cfcmt_lq_fs60m_{family}.pkl",
+        "dense_h2o_lq_b0_sagp": "dense_h2o_lq_b0.pkl",
+        "target_only_lq_fs30m_sagp": f"target_only_lq_fs30m_{family}.pkl",
+        "source_placebo_lq_b0_sagp": "source_placebo_lq_b0.pkl",
+    }
+    mp = models_dir / mapping[policy] if policy in mapping else None
+    return cfg, mp
+
+
+def run_eval_closed_loop(
+    *, data_dir: Path, result_dir: Path, staged_scenarios_dir: Path, ext_targets_dir: Path,
+    eval_split: str = "dev", p_cv: float = 0.10, workers: int = 12,
+    control_law_json: Path | None = None, enable_resume: bool = True,
+    adapt_draw_index: int = -1, expanded_virgin_count: int = 0,
+    policies: Sequence[str] = CLOSED_LOOP_POLICIES,
+    worker_fn: Any = eval_closed_loop_cell_worker,
+) -> dict[str, Any]:
+    """Run closed-loop target evaluation and write compact summary + `version_report.md`."""
+    d_dir, r_dir = validate_data_and_result_dirs(data_dir, result_dir)
+    ptag = _p_tag(p_cv)
+    m_dir = d_dir / "models" / f"{ptag}_d{adapt_draw_index}"
+    ckpt_dir = d_dir / f"eval_ckpts_{eval_split}_{ptag}_d{adapt_draw_index}"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    sagp_cfg = load_control_law_config(control_law_json)
+    target_scens = resolve_target_scenarios(staged_scenarios_dir=staged_scenarios_dir, ext_targets_dir=ext_targets_dir, must_exist=True)
+
+    tasks: list[tuple[Path, dict[str, Any]]] = []
+    for scen, cfg_path in target_scens.items():
+        fam = SCENARIO_TO_TARGET_FAMILY[scen]
+        seeds = target_eval_seeds_for_split(fam, eval_split, expanded_virgin_count=expanded_virgin_count)
+        for seed in seeds:
+            for pol in policies:
+                pcfg, mpath = _policy_spec(pol, fam, m_dir, sagp_cfg)
+                tasks.append((ckpt_dir / f"{scen}_s{seed}_{pol}.json", {"family": fam, "scenario": scen, "sumocfg": str(cfg_path), "seed": seed, "policy": pol, "p_cv": p_cv, "pressure_cfg": asdict(pcfg), "model_path": str(mpath) if mpath else None}))
+
+    completed, pending = [], []
+    for ckpt, t in tasks:
+        if enable_resume and ckpt.is_file():
+            completed.append(json.loads(ckpt.read_text(encoding="utf-8")))
+        else:
+            pending.append((ckpt, t))
+    total, done = len(tasks), len(completed)
+    print(f"SCHEDULEURM_PROGRESS stage=eval_closed_loop done={done}/{total} pct={100.0 * done / max(total, 1):.1f}", flush=True)
+    if pending:
+        with ProcessPoolExecutor(max_workers=max(1, int(workers))) as pool:
+            fmap = {pool.submit(worker_fn, t): ckpt for ckpt, t in pending}
+            for fut in as_completed(fmap):
+                row = fut.result()
+                fmap[fut].write_text(json.dumps(row), encoding="utf-8")
+                completed.append(row)
+                done += 1
+                if done % 10 == 0 or done == total:
+                    print(f"SCHEDULEURM_PROGRESS stage=eval_closed_loop done={done}/{total} pct={100.0 * done / max(total, 1):.1f} cell={row['scenario']}:{row['policy']}:s{row['seed']}", flush=True)
+
+    tables = build_city_summary_tables(completed)
+    baselines = ("cons_gp", "maxred_cons_gp", "cons_sagp", "dense_h2o_lq_b0_sagp", "target_only_lq_fs30m_sagp", "source_placebo_lq_b0_sagp")
+    paired = {
+        cand: paired_three_city_audit(completed, candidate_policy=cand, comparator_policies=baselines)
+        for cand in (
+            "cfcmt_lq_b0_gp",
+            "cfcmt_lq_b0_sagp",
+            "cfcmt_lq_fs30m_gp",
+            "cfcmt_lq_fs30m_sagp",
+            "cfcmt_lq_fs60m_sagp",
+        )
+        if cand in tables["policies"]
+    }
+    offline_path = r_dir / "offline_model_audit.json"
+    offline_audit = json.loads(offline_path.read_text(encoding="utf-8")) if offline_path.is_file() else None
+    sorted_rows = sorted(completed, key=lambda r: (str(r["scenario"]), int(r["seed"]), str(r["policy"])))
+    summary = {
+        "stage": "eval_closed_loop", "eval_split": eval_split, "p_cv": float(p_cv),
+        "adapt_draw_index": int(adapt_draw_index), "universal_sagp_config": asdict(sagp_cfg),
+        "city_tables": tables, "paired_audits": paired, "cell_count": len(completed),
+        "rows": sorted_rows,
+    }
+    (r_dir / "closed_loop_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    report_md = render_version_report_md(
+        title=f"Route-A CFCMT-LQ Evaluation Report ({eval_split})",
+        metadata={"eval_split": eval_split, "p_cv": p_cv, "adapt_draw_index": adapt_draw_index, "sagp_law": sagp_cfg.law, "cells": len(completed)},
+        city_tables=tables, paired_audits=paired, offline_audit=offline_audit,
+    )
+    (r_dir / "version_report.md").write_text(report_md, encoding="utf-8")
+    audit_result_dir_hygiene(r_dir)
+    return summary
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--stage", required=True, choices=("collect_source", "collect_target_adapt", "fit_models", "eval_closed_loop", "all_pilot"))
+    p.add_argument("--data-dir", type=Path, default=DEFAULT_ROUTE_A_DATA_DIR)
+    p.add_argument("--result-dir", type=Path, default=DEFAULT_ROUTE_A_RESULT_DIR)
+    p.add_argument("--workers", type=int, default=12)
+    p.add_argument("--p-cv", type=float, default=0.10)
+    p.add_argument("--eval-split", choices=("dev", "virgin"), default="dev")
+    p.add_argument("--control-law-json", type=Path, default=None)
+    p.add_argument("--enable-resume", action="store_true")
+    p.add_argument("--staged-scenarios-dir", type=Path, default=DEFAULT_STAGED_SCENARIOS_DIR)
+    p.add_argument("--source-scenarios-dir", type=Path, default=DEFAULT_SOURCE_SCENARIOS_DIR)
+    p.add_argument("--ext-targets-dir", type=Path, default=DEFAULT_EXT_TARGETS_DIR)
+    p.add_argument("--adapt-draw-index", type=int, default=-1)
+    p.add_argument("--expanded-virgin-count", type=int, default=0)
+    return p
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    args = build_arg_parser().parse_args(argv)
+    d_dir, r_dir = validate_data_and_result_dirs(args.data_dir, args.result_dir)
+    ptag = _p_tag(args.p_cv)
+    stages = ("collect_source", "collect_target_adapt", "fit_models", "eval_closed_loop") if args.stage == "all_pilot" else (args.stage,)
+
+    for st in stages:
+        if st == "collect_source":
+            scens = resolve_source_scenarios(staged_scenarios_dir=args.staged_scenarios_dir, source_scenarios_dir=args.source_scenarios_dir, must_exist=True)
+            ckpt_dir = d_dir / f"collect_source_ckpts_{ptag}"
+            tasks = [{"scenario": s, "domain": SOURCE_SCENARIO_DOMAINS[s], "sumocfg": str(c), "seed": sd, "p_cv": args.p_cv, "out_npz": str(ckpt_dir / f"{s}_s{sd}.npz")} for s, c in scens.items() for sd in SOURCE_SEEDS]
+            out_npz = d_dir / "datasets" / f"source_passive_{ptag}.npz"
+            _run_collection_stage(stage=st, tasks=tasks, merge_groups={str(out_npz): [Path(t["out_npz"]) for t in tasks]}, result_dir=r_dir, workers=args.workers, enable_resume=args.enable_resume, manifest_meta={"p_cv": args.p_cv, "seeds": list(SOURCE_SEEDS)})
+        elif st == "collect_target_adapt":
+            scens = resolve_target_scenarios(staged_scenarios_dir=args.staged_scenarios_dir, ext_targets_dir=args.ext_targets_dir, must_exist=True)
+            a_seeds = resolve_adaptation_seeds(args.adapt_draw_index)
+            ckpt_dir = d_dir / f"collect_target_adapt_ckpts_{ptag}_d{args.adapt_draw_index}"
+            tasks, groups = [], {}
+            for s, c in scens.items():
+                fam = SCENARIO_TO_TARGET_FAMILY[s]
+                out_npz = str(d_dir / "datasets" / f"target_adapt_{fam}_{ptag}_d{args.adapt_draw_index}.npz")
+                for sd in a_seeds:
+                    p_out = ckpt_dir / f"{s}_s{sd}.npz"
+                    tasks.append({"scenario": s, "domain": fam, "sumocfg": str(c), "seed": sd, "p_cv": args.p_cv, "out_npz": str(p_out)})
+                    groups.setdefault(out_npz, []).append(p_out)
+            _run_collection_stage(stage=st, tasks=tasks, merge_groups=groups, result_dir=r_dir, workers=args.workers, enable_resume=args.enable_resume, manifest_meta={"p_cv": args.p_cv, "adapt_draw_index": args.adapt_draw_index, "seeds": list(a_seeds)})
+        elif st == "fit_models":
+            run_fit_models(data_dir=d_dir, result_dir=r_dir, p_cv=args.p_cv, adapt_draw_index=args.adapt_draw_index)
+        elif st == "eval_closed_loop":
+            run_eval_closed_loop(data_dir=d_dir, result_dir=r_dir, staged_scenarios_dir=args.staged_scenarios_dir, ext_targets_dir=args.ext_targets_dir, eval_split=args.eval_split, p_cv=args.p_cv, workers=args.workers, control_law_json=args.control_law_json, enable_resume=args.enable_resume, adapt_draw_index=args.adapt_draw_index, expanded_virgin_count=args.expanded_virgin_count)
+
+
+if __name__ == "__main__":
+    main()

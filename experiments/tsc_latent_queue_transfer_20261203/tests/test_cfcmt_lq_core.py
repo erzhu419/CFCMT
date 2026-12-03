@@ -1,0 +1,765 @@
+"""Core unit tests for `lane_features.py` and `cfcmt_lq_model.py` (no libsumo needed)."""
+
+from __future__ import annotations
+
+import ast
+from dataclasses import dataclass
+import inspect
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+
+from experiments.tsc_partial_cv_pilot_20261118.cfcmt_cv_model import (
+    build_1hop_tls_neighbors,
+)
+from experiments.tsc_partial_cv_pilot_20261118.cv_sensor import (
+    LaneCvObservation,
+    PartialCvObserver,
+    select_observed_pressure_phase,
+)
+from experiments.tsc_partial_cv_pilot_20261118.phase0_sensor_gap import (
+    _oracle_gp_phase,
+)
+import experiments.tsc_latent_queue_transfer_20261203.lane_features as lane_features_mod
+from experiments.tsc_latent_queue_transfer_20261203.lane_features import (
+    MECHANISM_FEATURE_NAMES,
+    LaneFeatureBundle,
+    extract_lane_mechanism_features,
+    reconstruct_effective_lane_demand,
+)
+from experiments.tsc_latent_queue_transfer_20261203.cfcmt_lq_model import (
+    AnalyticalPressureConfig,
+    DenseH2OLatentQueueEstimator,
+    FactoredLatentQueueEstimator,
+    SourcePlaceboLatentQueueEstimator,
+    TargetOnlyLatentQueueEstimator,
+    compute_domain_balanced_weights,
+    compute_physics_baseline_estimates,
+    select_phase_from_lane_estimates,
+)
+
+
+@dataclass(frozen=True)
+class _MockTlsInfo:
+    tls_id: str
+    controlled_links: tuple[tuple[tuple[str, str, int], ...], ...]
+    incoming_lanes: tuple[str, ...]
+
+
+class _MockExecutor:
+    def __init__(self, feasible: tuple[str, ...], current_green_state: str | None = None) -> None:
+        self._feasible = feasible
+        self.current_green_state = current_green_state or feasible[0]
+
+    def feasible_states_now(self) -> tuple[str, ...]:
+        return self._feasible
+
+
+class _MockLaneApi:
+    def __init__(
+        self,
+        lengths: dict[str, float],
+        speeds: dict[str, float],
+        halted: dict[str, float],
+        vehs: dict[str, float],
+        occ: dict[str, float],
+        veh_ids: dict[str, list[str]] | None = None,
+    ) -> None:
+        self._lengths = lengths
+        self._speeds = speeds
+        self._halted = halted
+        self._vehs = vehs
+        self._occ = occ
+        self._veh_ids = veh_ids or {k: [] for k in lengths}
+
+    def getLength(self, lid: str) -> float:
+        return self._lengths[lid]
+
+    def getMaxSpeed(self, lid: str) -> float:
+        return self._speeds[lid]
+
+    def getLastStepHaltingNumber(self, lid: str) -> float:
+        return self._halted[lid]
+
+    def getLastStepVehicleNumber(self, lid: str) -> float:
+        return self._vehs[lid]
+
+    def getLastStepOccupancy(self, lid: str) -> float:
+        return self._occ[lid]
+
+    def getLastStepVehicleIDs(self, lid: str) -> list[str]:
+        return self._veh_ids.get(lid, [])
+
+
+class _MockTlsApi:
+    def __init__(self, states: dict[str, str]) -> None:
+        self._states = states
+
+    def getRedYellowGreenState(self, tls_id: str) -> str:
+        return self._states[tls_id]
+
+
+class _MockVehApi:
+    def __init__(self, speeds: dict[str, float], positions: dict[str, float]) -> None:
+        self._speeds = speeds
+        self._positions = positions
+
+    def getSpeed(self, vid: str) -> float:
+        return self._speeds[vid]
+
+    def getLanePosition(self, vid: str) -> float:
+        return self._positions[vid]
+
+
+class _MockSumoApi:
+    def __init__(
+        self,
+        lane: _MockLaneApi,
+        trafficlight: _MockTlsApi,
+        vehicle: _MockVehApi,
+    ) -> None:
+        self.lane = lane
+        self.trafficlight = trafficlight
+        self.vehicle = vehicle
+
+
+class _MockObserver:
+    def __init__(
+        self,
+        *,
+        p_cv: float,
+        incoming_lanes: tuple[str, ...],
+        in_to_out_lanes: dict[str, tuple[str, ...]],
+        observations: dict[str, LaneCvObservation],
+    ) -> None:
+        self.p_cv = p_cv
+        self.incoming_lanes = incoming_lanes
+        self.in_to_out_lanes = in_to_out_lanes
+        self._obs = observations
+
+    @property
+    def observations(self) -> dict[str, LaneCvObservation]:
+        return self._obs
+
+
+def _build_two_signal_fixture(rng: np.random.Generator) -> tuple[dict[str, _MockTlsInfo], _MockObserver, dict[str, tuple[str, ...]], dict[str, tuple[str, ...]]]:
+    """Create a 2-intersection corridor fixture (`J1 -> J2`) with multi-lane approaches."""
+    # J1 incoming: w1_0, w1_1 (to mid_0, mid_1), n1_0 (to s_out_0), e_dead_0 (no outgoing lane)
+    # J2 incoming: mid_0, mid_1 (to e2_0, e2_1), n2_0 (to s2_out_0)
+    j1_links = (
+        ((("w1_0", "mid_0", 0),)),
+        ((("w1_1", "mid_1", 0),)),
+        ((("n1_0", "s_out_0", 0),)),
+        ((("e_dead_0", "", 0),)),
+    )
+    j2_links = (
+        ((("mid_0", "e2_0", 0),)),
+        ((("mid_1", "e2_1", 0),)),
+        ((("n2_0", "s2_out_0", 0),)),
+    )
+    infos = {
+        "J1": _MockTlsInfo(
+            tls_id="J1",
+            controlled_links=j1_links,
+            incoming_lanes=("e_dead_0", "n1_0", "w1_0", "w1_1"),
+        ),
+        "J2": _MockTlsInfo(
+            tls_id="J2",
+            controlled_links=j2_links,
+            incoming_lanes=("mid_0", "mid_1", "n2_0"),
+        ),
+    }
+    up_nb, down_nb, _ = build_1hop_tls_neighbors(infos)
+    incoming = tuple(sorted(set(infos["J1"].incoming_lanes) | set(infos["J2"].incoming_lanes)))
+    all_lanes = incoming + ("s_out_0", "e2_0", "e2_1", "s2_out_0")
+    in_to_out = {
+        "w1_0": ("mid_0",),
+        "w1_1": ("mid_1",),
+        "n1_0": ("s_out_0",),
+        "e_dead_0": (),
+        "mid_0": ("e2_0",),
+        "mid_1": ("e2_1",),
+        "n2_0": ("s2_out_0",),
+    }
+
+    p_cv = 0.10
+    obs_map: dict[str, LaneCvObservation] = {}
+    for lid in all_lanes:
+        length = float(rng.uniform(120.0, 300.0))
+        vmax = float(rng.choice([11.11, 13.89, 16.67]))
+        cv_veh = float(rng.integers(0, 5))
+        cv_halt = float(rng.integers(0, int(cv_veh) + 1))
+        cv_slow = float(rng.integers(int(cv_halt), int(cv_veh) + 1))
+        max_halt_dist = float(rng.uniform(0.0, min(length * 0.8, 120.0))) if cv_halt > 0 else 0.0
+        sw_q = max(cv_halt / p_cv, max_halt_dist / 7.5)
+        cons_q = float(np.clip(sw_q + rng.normal(0.0, 2.0), 0.0, length / 7.5))
+        cv_occ = min(100.0, 100.0 * (cv_veh * 5.0) / length)
+        is_green = bool(rng.integers(0, 2))
+        obs_map[lid] = LaneCvObservation(
+            lane_id=lid,
+            lane_length_m=length,
+            speed_limit_mps=vmax,
+            cv_veh_count=cv_veh,
+            cv_halted_count=cv_halt,
+            cv_slow_count=cv_slow,
+            cv_mean_speed_mps=float(rng.uniform(0.0, vmax)) if cv_veh > 0 else vmax,
+            cv_occ_pct=cv_occ,
+            cv_max_halt_dist_m=max_halt_dist,
+            cv_max_slow_dist_m=max_halt_dist,
+            cv_wait_sec_sum=float(cv_halt * rng.uniform(5.0, 40.0)),
+            cv_wait_sec_max=float(rng.uniform(5.0, 40.0)) if cv_halt > 0 else 0.0,
+            is_green_now=is_green,
+            red_elapsed_sec=0.0 if is_green else float(rng.uniform(5.0, 75.0)),
+            green_elapsed_sec=float(rng.uniform(5.0, 45.0)) if is_green else 0.0,
+            sec_since_last_cv=0.0 if cv_veh > 0 else float(rng.uniform(1.0, 60.0)),
+            red_window_max_halt_dist_m=max_halt_dist,
+            ema_arrival_rate_60s=float(rng.uniform(0.01, 0.25)),
+            ema_arrival_rate_300s=float(rng.uniform(0.01, 0.25)),
+            shockwave_queue_est=sw_q,
+            conservation_queue_est=cons_q,
+        )
+
+    observer = _MockObserver(
+        p_cv=p_cv,
+        incoming_lanes=incoming,
+        in_to_out_lanes=in_to_out,
+        observations=obs_map,
+    )
+    return infos, observer, up_nb, down_nb
+
+
+def test_strict_non_leakage_ast_and_signature() -> None:
+    """Enforce zero `sumo_api` references in `lane_features.py` source and AST."""
+    path = Path(lane_features_mod.__file__).resolve()
+    source = path.read_text(encoding="utf-8")
+    assert "sumo_api" not in source
+
+    tree = ast.parse(source, filename=str(path))
+    banned_tokens = {"sumo_api", "traci", "libsumo", "getLastStepHaltingNumber"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
+            assert node.id not in banned_tokens
+        elif isinstance(node, ast.Attribute):
+            assert node.attr not in banned_tokens
+        elif isinstance(node, ast.arg):
+            assert node.arg not in banned_tokens
+
+    sig = inspect.signature(extract_lane_mechanism_features)
+    assert tuple(sig.parameters.keys()) == ("infos", "observer", "up_nb", "down_nb")
+    for param in sig.parameters.values():
+        assert param.kind == inspect.Parameter.KEYWORD_ONLY
+
+
+def test_lane_feature_bundle_shapes_bounds_and_dense_alignment() -> None:
+    rng = np.random.default_rng(12345)
+    infos, observer, up_nb, down_nb = _build_two_signal_fixture(rng)
+    bundle = extract_lane_mechanism_features(
+        infos=infos, observer=observer, up_nb=up_nb, down_nb=down_nb
+    )
+
+    n_lanes = len(bundle.lane_ids)
+    assert n_lanes == 7
+    assert bundle.X_halted.shape == (n_lanes, len(MECHANISM_FEATURE_NAMES["halted"]))
+    assert bundle.X_moving.shape == (n_lanes, len(MECHANISM_FEATURE_NAMES["moving"]))
+    assert bundle.X_down_occ.shape == (n_lanes, len(MECHANISM_FEATURE_NAMES["down_occ"]))
+    assert bundle.X_dense.shape == (n_lanes, len(MECHANISM_FEATURE_NAMES["dense"]))
+
+    # Verify `dense` is exact deduplicated union of the 3 mechanism parent sets
+    expected_dense = tuple(
+        dict.fromkeys(
+            MECHANISM_FEATURE_NAMES["halted"]
+            + MECHANISM_FEATURE_NAMES["moving"]
+            + MECHANISM_FEATURE_NAMES["down_occ"]
+        )
+    )
+    assert MECHANISM_FEATURE_NAMES["dense"] == expected_dense
+
+    for arr in (bundle.X_halted, bundle.X_moving, bundle.X_down_occ, bundle.X_dense):
+        assert arr.dtype == np.float64
+        assert np.all(np.isfinite(arr))
+
+    # Every shared column in `X_dense` matches the mechanism-specific column bit-for-bit
+    dense_idx = {name: i for i, name in enumerate(MECHANISM_FEATURE_NAMES["dense"])}
+    for mech, X_m in (
+        ("halted", bundle.X_halted),
+        ("moving", bundle.X_moving),
+        ("down_occ", bundle.X_down_occ),
+    ):
+        for col_i, fname in enumerate(MECHANISM_FEATURE_NAMES[mech]):
+            np.testing.assert_array_equal(X_m[:, col_i], bundle.X_dense[:, dense_idx[fname]])
+
+    # Physical sandwich bounds: lb <= anchor <= ub
+    for mech in ("halted", "moving", "down_occ"):
+        lb = bundle.lower_bounds[mech]
+        anc = bundle.anchors[mech]
+        ub = bundle.upper_bounds[mech]
+        assert np.all(lb <= anc + 1e-12)
+        assert np.all(anc <= ub + 1e-12)
+
+    # Lane without outgoing links (`e_dead_0`) has `has_down_lanes == 0` and `anchor_down == 0`
+    dead_idx = bundle.lane_ids.index("e_dead_0")
+    has_down_col = MECHANISM_FEATURE_NAMES["down_occ"].index("has_down_lanes")
+    assert bundle.X_down_occ[dead_idx, has_down_col] == 0.0
+    assert bundle.anchors["down_occ"][dead_idx] == 0.0
+
+
+def test_reconstruct_effective_lane_demand_matches_oracle_formula() -> None:
+    n_h = np.array([0.0, 5.0, 12.0], dtype=np.float64)
+    n_m = np.array([0.0, 3.0, 8.0], dtype=np.float64)
+    lengths = np.array([200.0, 200.0, 80.0], dtype=np.float64)
+
+    q_eff = reconstruct_effective_lane_demand(n_h, n_m, lengths)
+    n_tot = n_h + n_m
+    occ = np.clip(100.0 * 5.0 * n_tot / lengths, 0.0, 100.0)
+    oracle_formula = n_h + 0.35 * n_tot + 0.025 * occ
+    np.testing.assert_allclose(q_eff, oracle_formula, rtol=0.0, atol=1e-12)
+
+
+def _make_synthetic_dataset(
+    rng: np.random.Generator,
+    n_rows: int,
+    *,
+    scale_shift: float = 1.0,
+    bias_shift: float = 0.0,
+    domains: tuple[str, ...] = ("hangzhou", "atlanta", "cologne"),
+    seeds: tuple[int, ...] = (2027, 3037),
+) -> dict[str, Any]:
+    d_h = len(MECHANISM_FEATURE_NAMES["halted"])
+    d_m = len(MECHANISM_FEATURE_NAMES["moving"])
+    d_d = len(MECHANISM_FEATURE_NAMES["down_occ"])
+    d_all = len(MECHANISM_FEATURE_NAMES["dense"])
+
+    X_dense = rng.normal(0.0, 1.0, size=(n_rows, d_all))
+    dense_idx = {name: i for i, name in enumerate(MECHANISM_FEATURE_NAMES["dense"])}
+    X_h = X_dense[:, [dense_idx[f] for f in MECHANISM_FEATURE_NAMES["halted"]]].copy()
+    X_m = X_dense[:, [dense_idx[f] for f in MECHANISM_FEATURE_NAMES["moving"]]].copy()
+    X_d = X_dense[:, [dense_idx[f] for f in MECHANISM_FEATURE_NAMES["down_occ"]]].copy()
+
+    lane_lengths = rng.uniform(120.0, 240.0, size=n_rows)
+    lane_cap = lane_lengths / 7.5
+    lb_h = rng.uniform(0.0, 3.0, size=n_rows)
+    ub_h = lane_cap.copy()
+    anchor_h = np.clip(lb_h + rng.uniform(1.0, 6.0, size=n_rows), lb_h, ub_h)
+
+    lb_m = rng.uniform(0.0, 2.0, size=n_rows)
+    ub_m = lane_cap.copy()
+    anchor_m = np.clip(lb_m + rng.uniform(0.5, 4.0, size=n_rows), lb_m, ub_m)
+
+    lb_d = rng.uniform(0.0, 15.0, size=n_rows)
+    ub_d = np.full(n_rows, 100.0, dtype=np.float64)
+    anchor_d = np.clip(lb_d + rng.uniform(2.0, 25.0, size=n_rows), lb_d, ub_d)
+
+    # True causal mechanism signals depend ONLY on each mechanism's own parents
+    sig_h = scale_shift * (2.5 * np.tanh(X_h[:, 3]) + 1.8 * X_h[:, 10]) + bias_shift
+    sig_m = scale_shift * (2.0 * np.tanh(X_m[:, 8]) - 1.2 * X_m[:, 7]) + 0.5 * bias_shift
+    sig_d = scale_shift * (12.0 * np.tanh(X_d[:, 5]) + 6.0 * X_d[:, 8]) + 2.0 * bias_shift
+
+    y_h = np.clip(anchor_h + sig_h + rng.normal(0.0, 0.25, size=n_rows), lb_h, ub_h)
+    y_m = np.clip(
+        anchor_m + sig_m + rng.normal(0.0, 0.25, size=n_rows),
+        lb_m,
+        np.maximum(lb_m, lane_cap - y_h),
+    )
+    y_d = np.clip(anchor_d + sig_d + rng.normal(0.0, 0.8, size=n_rows), lb_d, ub_d)
+    y_q = reconstruct_effective_lane_demand(y_h, y_m, lane_lengths)
+
+    # Deliberately imbalanced domain counts to test balanced weighting
+    dom_probs = np.linspace(1.0, 3.0, len(domains))
+    dom_probs /= dom_probs.sum()
+    domain_ids = rng.choice(domains, size=n_rows, p=dom_probs)
+    seed_ids = rng.choice(seeds, size=n_rows)
+
+    return {
+        "X_halted": X_h,
+        "X_moving": X_m,
+        "X_down_occ": X_d,
+        "X_dense": X_dense,
+        "anchor_halted": anchor_h,
+        "anchor_moving": anchor_m,
+        "anchor_down_occ": anchor_d,
+        "lb_halted": lb_h,
+        "lb_moving": lb_m,
+        "lb_down_occ": lb_d,
+        "ub_halted": ub_h,
+        "ub_moving": ub_m,
+        "ub_down_occ": ub_d,
+        "lane_lengths": lane_lengths,
+        "y_halted": y_h,
+        "y_moving": y_m,
+        "y_down_occ": y_d,
+        "y_q_eff": y_q,
+        "domain_ids": domain_ids,
+        "seed_ids": seed_ids,
+    }
+
+
+def _dataset_to_bundle(ds: dict[str, Any]) -> LaneFeatureBundle:
+    n = int(ds["X_halted"].shape[0])
+    return LaneFeatureBundle(
+        lane_ids=tuple(f"lane_{i}" for i in range(n)),
+        X_halted=ds["X_halted"],
+        X_moving=ds["X_moving"],
+        X_down_occ=ds["X_down_occ"],
+        X_dense=ds["X_dense"],
+        anchors={
+            "halted": ds["anchor_halted"],
+            "moving": ds["anchor_moving"],
+            "down_occ": ds["anchor_down_occ"],
+        },
+        lower_bounds={
+            "halted": ds["lb_halted"],
+            "moving": ds["lb_moving"],
+            "down_occ": ds["lb_down_occ"],
+        },
+        upper_bounds={
+            "halted": ds["ub_halted"],
+            "moving": ds["ub_moving"],
+            "down_occ": ds["ub_down_occ"],
+        },
+        lane_lengths=ds["lane_lengths"],
+    )
+
+
+def test_adversarial_sandwich_bounds_invariant() -> None:
+    """Stress-test sandwich projection under +-1e6 adversarial residual corruption."""
+    rng = np.random.default_rng(99)
+    ds = _make_synthetic_dataset(rng, 240)
+    bundle = _dataset_to_bundle(ds)
+
+    est = FactoredLatentQueueEstimator().fit(ds, random_state=42)
+    dense_est = DenseH2OLatentQueueEstimator().fit(ds, random_state=42)
+
+    for sign in (+1.0, -1.0):
+        for m in ("halted", "moving", "down_occ"):
+            est.adapters_[m] = type(est.adapters_[m])(
+                mechanism=m, a=1.0, b=sign * 1e6
+            )
+        pred = est.predict(bundle)
+        lane_cap = bundle.lane_lengths / 7.5
+        assert np.all(pred.n_halted >= bundle.lower_bounds["halted"] - 1e-12)
+        assert np.all(pred.n_halted <= bundle.upper_bounds["halted"] + 1e-12)
+        assert np.all(pred.n_moving >= bundle.lower_bounds["moving"] - 1e-12)
+        assert np.all(
+            pred.n_moving
+            <= np.maximum(bundle.lower_bounds["moving"], lane_cap - pred.n_halted) + 1e-12
+        )
+        assert np.all(pred.down_occ >= bundle.lower_bounds["down_occ"] - 1e-12)
+        assert np.all(pred.down_occ <= 100.0 + 1e-12)
+        assert len(pred.to_q_eff_map()) == len(bundle.lane_ids)
+        assert len(pred.to_down_occ_map()) == len(bundle.lane_ids)
+
+        for m in ("q_eff", "down_occ"):
+            dense_est.adapters_[m] = type(dense_est.adapters_[m])(
+                mechanism=m, a=1.0, b=sign * 1e6
+            )
+        d_pred = dense_est.predict(bundle)
+        assert np.all(d_pred.down_occ >= bundle.lower_bounds["down_occ"] - 1e-12)
+        assert np.all(d_pred.down_occ <= 100.0 + 1e-12)
+        assert np.all(np.isfinite(d_pred.q_eff))
+
+
+def test_domain_balanced_weights_and_nested_vs_flat_dataset_parity() -> None:
+    domains = ["hz"] * 100 + ["atl"] * 25 + ["col"] * 50
+    w = compute_domain_balanced_weights(len(domains), domains)
+    assert np.isclose(np.mean(w), 1.0)
+    assert np.isclose(np.sum(w[:100]), np.sum(w[100:125]))
+    assert np.isclose(np.sum(w[:100]), np.sum(w[125:]))
+
+    rng = np.random.default_rng(7)
+    flat_ds = _make_synthetic_dataset(rng, 260)
+    nested_ds = {
+        "X_halted": flat_ds["X_halted"],
+        "X_moving": flat_ds["X_moving"],
+        "X_down_occ": flat_ds["X_down_occ"],
+        "X_dense": flat_ds["X_dense"],
+        "anchors": {
+            "halted": flat_ds["anchor_halted"],
+            "moving": flat_ds["anchor_moving"],
+            "down_occ": flat_ds["anchor_down_occ"],
+        },
+        "lower_bounds": {
+            "halted": flat_ds["lb_halted"],
+            "moving": flat_ds["lb_moving"],
+            "down_occ": flat_ds["lb_down_occ"],
+        },
+        "upper_bounds": {
+            "halted": flat_ds["ub_halted"],
+            "moving": flat_ds["ub_moving"],
+            "down_occ": flat_ds["ub_down_occ"],
+        },
+        "targets": {
+            "halted": flat_ds["y_halted"],
+            "moving": flat_ds["y_moving"],
+            "down_occ": flat_ds["y_down_occ"],
+            "q_eff": flat_ds["y_q_eff"],
+        },
+        "lane_lengths": flat_ds["lane_lengths"],
+        "domains": flat_ds["domain_ids"],
+    }
+
+    bundle = _dataset_to_bundle(flat_ds)
+    e_flat = FactoredLatentQueueEstimator().fit(flat_ds, random_state=42)
+    e_nest = FactoredLatentQueueEstimator().fit(nested_ds, random_state=42)
+    p_flat = e_flat.predict(bundle)
+    p_nest = e_nest.predict(bundle)
+    np.testing.assert_allclose(p_flat.q_eff, p_nest.q_eff, rtol=0.0, atol=1e-12)
+    np.testing.assert_allclose(p_flat.down_occ, p_nest.down_occ, rtol=0.0, atol=1e-12)
+
+
+def test_empirical_bayes_adaptation_shrinkage_and_improvement() -> None:
+    rng = np.random.default_rng(2026)
+    src_ds = _make_synthetic_dataset(rng, 900, scale_shift=1.0, bias_shift=0.0)
+    tgt_adapt = _make_synthetic_dataset(
+        rng, 400, scale_shift=1.45, bias_shift=1.8, seeds=(5057, 6067)
+    )
+    tgt_test = _make_synthetic_dataset(
+        rng, 400, scale_shift=1.45, bias_shift=1.8, seeds=(7077, 8087)
+    )
+    test_bundle = _dataset_to_bundle(tgt_test)
+
+    est = FactoredLatentQueueEstimator().fit(src_ds, random_state=42)
+    pred_b0 = est.predict(test_bundle)
+    mse_b0_q = float(np.mean((pred_b0.q_eff - tgt_test["y_q_eff"]) ** 2))
+    mse_b0_d = float(np.mean((pred_b0.down_occ - tgt_test["y_down_occ"]) ** 2))
+
+    audit = est.adapt_few_shot(tgt_adapt, group_ids=tgt_adapt["seed_ids"])
+    for m in ("halted", "moving", "down_occ"):
+        assert audit["mechanisms"][m]["oof_mse_after"] <= audit["mechanisms"][m]["oof_mse_before"] + 1e-12
+
+    pred_fs = est.predict(test_bundle)
+    mse_fs_q = float(np.mean((pred_fs.q_eff - tgt_test["y_q_eff"]) ** 2))
+    mse_fs_d = float(np.mean((pred_fs.down_occ - tgt_test["y_down_occ"]) ** 2))
+    assert mse_fs_q < mse_b0_q
+    assert mse_fs_d < mse_b0_d
+
+    # Uninformative zero-shift noisy target must shrink safely without degrading OOF MSE
+    est.reset_adaptation()
+    noisy_same = _make_synthetic_dataset(
+        rng, 40, scale_shift=1.0, bias_shift=0.0, seeds=(5057, 6067)
+    )
+    audit_noise = est.adapt_few_shot(noisy_same, group_ids=noisy_same["seed_ids"])
+    for m in ("halted", "moving", "down_occ"):
+        assert audit_noise[m]["oof_mse_after"] <= audit_noise[m]["oof_mse_before"] + 1e-12
+
+
+def test_matched_controls_determinism_and_factored_advantage() -> None:
+    rng = np.random.default_rng(31415)
+    src_ds = _make_synthetic_dataset(rng, 800)
+    # Shift spurious non-parent columns strongly at test time: Dense-H2O suffers, Factored is invariant
+    test_ds = _make_synthetic_dataset(rng, 300)
+    # Perturb downstream features while checking upstream halted queue accuracy
+    halted_cols = set(MECHANISM_FEATURE_NAMES["halted"])
+    for col_i, fname in enumerate(MECHANISM_FEATURE_NAMES["dense"]):
+        if fname not in halted_cols:
+            test_ds["X_dense"][:, col_i] += rng.normal(8.0, 4.0, size=300)
+    bundle = _dataset_to_bundle(test_ds)
+
+    cfcmt_1 = FactoredLatentQueueEstimator().fit(src_ds, random_state=42)
+    cfcmt_2 = FactoredLatentQueueEstimator().fit(src_ds, random_state=42)
+    p1 = cfcmt_1.predict(bundle)
+    p2 = cfcmt_2.predict(bundle)
+    np.testing.assert_array_equal(p1.q_eff, p2.q_eff)
+
+    placebo = SourcePlaceboLatentQueueEstimator().fit(src_ds, random_state=42)
+    p_placebo = placebo.predict(bundle)
+
+    dense = DenseH2OLatentQueueEstimator().fit(src_ds, random_state=42)
+    p_dense = dense.predict(bundle)
+
+    tgt_only = TargetOnlyLatentQueueEstimator()
+    tgt_only.adapt_few_shot(src_ds)
+    p_tgt = tgt_only.predict(bundle)
+    assert p_tgt.q_eff.shape == (300,)
+
+    rmse_cfcmt = float(np.sqrt(np.mean((p1.q_eff - test_ds["y_q_eff"]) ** 2)))
+    rmse_placebo = float(np.sqrt(np.mean((p_placebo.q_eff - test_ds["y_q_eff"]) ** 2)))
+    assert rmse_cfcmt < rmse_placebo
+    assert np.all(np.isfinite(p_dense.q_eff))
+
+
+def test_oracle_gp_and_cons_gp_bit_for_bit_parity() -> None:
+    """Verify 100% bit-for-bit phase selection parity with `_oracle_gp_phase` and `Cons-GP`."""
+    rng = np.random.default_rng(20261203)
+    links = (
+        ((("w_0", "e_out_0", 0),)),
+        ((("w_1", "e_out_1", 0),)),
+        ((("e_0", "w_out_0", 0),)),
+        ((("n_0", "s_out_0", 0),)),
+        ((("s_0", "", 0),)),  # boundary exit with empty out_lane
+    )
+    info = _MockTlsInfo(
+        tls_id="T0",
+        controlled_links=links,
+        incoming_lanes=("e_0", "n_0", "s_0", "w_0", "w_1"),
+    )
+    feasible = ("GGrrr", "rrGrr", "rrrGG", "GrrGr")
+    all_lanes = ("w_0", "w_1", "e_0", "n_0", "s_0", "e_out_0", "e_out_1", "w_out_0", "s_out_0")
+
+    for trial in range(50):
+        lengths = {l: 200.0 for l in all_lanes}
+        speeds = {l: 13.89 for l in all_lanes}
+        halted = {l: float(rng.integers(0, 12)) for l in all_lanes}
+        vehs = {l: halted[l] + float(rng.integers(0, 10)) for l in all_lanes}
+        occ = {l: float(rng.uniform(0.0, 85.0)) for l in all_lanes}
+        if trial == 0:
+            # Force exact tie between phases 0 and 1 to verify deterministic tie-breaking
+            for l in all_lanes:
+                halted[l] = 4.0
+                vehs[l] = 6.0
+                occ[l] = 20.0
+            occ["e_out_0"] = 20.0
+            occ["e_out_1"] = 20.0
+            occ["w_out_0"] = 20.0
+            halted["e_0"] = 8.0
+            vehs["e_0"] = 12.0
+            # Phase 0 has 2 lanes (`w_0`, `w_1`), Phase 1 has 1 lane (`e_0`): make scores equal
+            occ["e_0"] = 40.0
+
+        veh_ids: dict[str, list[str]] = {}
+        veh_spd: dict[str, float] = {}
+        veh_pos: dict[str, float] = {}
+        for l in all_lanes:
+            n_tot = int(vehs[l])
+            n_h = int(halted[l])
+            vids = [f"{l}_v{k}_{trial}" for k in range(n_tot)]
+            veh_ids[l] = vids
+            for k, vid in enumerate(vids):
+                veh_spd[vid] = 0.0 if k < n_h else 10.0
+                veh_pos[vid] = 190.0 - 7.5 * k
+
+        sumo_api = _MockSumoApi(
+            lane=_MockLaneApi(lengths, speeds, halted, vehs, occ, veh_ids),
+            trafficlight=_MockTlsApi({"T0": feasible[trial % len(feasible)]}),
+            vehicle=_MockVehApi(veh_spd, veh_pos),
+        )
+        executor = _MockExecutor(feasible, current_green_state=feasible[trial % len(feasible)])
+        observer = PartialCvObserver(
+            sumo_api=sumo_api, infos={"T0": info}, seed=100 + trial, p_cv=0.10
+        )
+        observer.observe_step(sumo_api, dt_sec=1.0)
+
+        oracle_expected = _oracle_gp_phase(sumo_api, info, executor, mode="oracle_gp")
+
+        # 1. Parity with incoming-lane-keyed `lane_down_occ`
+        lane_q_eff_in: dict[str, float] = {}
+        lane_down_occ_in: dict[str, float] = {}
+        for l in info.incoming_lanes:
+            lane_q_eff_in[l] = halted[l] + 0.35 * vehs[l] + 0.025 * occ[l]
+            outs = observer.in_to_out_lanes.get(l, ())
+            lane_down_occ_in[l] = float(np.mean([occ[o] for o in outs])) if outs else 0.0
+
+        got_in = select_phase_from_lane_estimates(
+            info=info,
+            executor=executor,
+            observer=observer,
+            lane_q_eff=lane_q_eff_in,
+            lane_down_occ=lane_down_occ_in,
+            config=AnalyticalPressureConfig(law="exact_gp"),
+        )
+        assert got_in == oracle_expected
+
+        # 2. Parity with outgoing-lane-keyed `lane_down_occ`
+        got_out = select_phase_from_lane_estimates(
+            info=info,
+            executor=executor,
+            observer=observer,
+            lane_q_eff=lane_q_eff_in,
+            lane_down_occ=occ,
+            config=AnalyticalPressureConfig(law="exact_gp"),
+        )
+        assert got_out == oracle_expected
+
+        # 3. Bit-for-bit parity between `compute_physics_baseline_estimates` and `conservation_gp`
+        bundle = extract_lane_mechanism_features(
+            infos={"T0": info}, observer=observer, up_nb={"T0": ()}, down_nb={"T0": ()}
+        )
+        phys_pred = compute_physics_baseline_estimates(bundle, observer)
+        cons_expected = select_observed_pressure_phase(
+            info=info, executor=executor, observer=observer, mode="conservation_gp"
+        )
+        cons_got = select_phase_from_lane_estimates(
+            info=info,
+            executor=executor,
+            observer=observer,
+            lane_q_eff=phys_pred.to_q_eff_map(),
+            lane_down_occ=phys_pred.to_down_occ_map(),
+            config=AnalyticalPressureConfig(law="exact_gp"),
+        )
+        assert cons_got == cons_expected
+
+
+def test_spillback_gp_and_max_pressure_and_hysteresis_laws() -> None:
+    links = (
+        ((("w_0", "e_out", 0),)),
+        ((("n_0", "s_out", 0),)),
+    )
+    info = _MockTlsInfo(
+        tls_id="T0",
+        controlled_links=links,
+        incoming_lanes=("n_0", "w_0"),
+    )
+    executor = _MockExecutor(("Gr", "rG"), current_green_state="rG")
+
+    # Phase "Gr" (`w_0`) has higher upstream demand (20 vs 10) but severe downstream spillback (95%)
+    lane_q_eff = {"w_0": 20.0, "n_0": 10.0}
+    lane_down_occ = {"w_0": 95.0, "n_0": 10.0}
+    lane_down_q = {"w_0": 25.0, "n_0": 1.0}
+
+    # Exact GP picks "Gr" (`20 - 0.02*95 = 18.1` > `10 - 0.02*10 = 9.8`)
+    act_gp = select_phase_from_lane_estimates(
+        info=info,
+        executor=executor,
+        observer=None,
+        lane_q_eff=lane_q_eff,
+        lane_down_occ=lane_down_occ,
+        config=AnalyticalPressureConfig(law="exact_gp"),
+    )
+    assert act_gp == "Gr"
+
+    # Spillback-GP attenuates jammed "Gr" discharge and switches to clear "rG"
+    act_sagp = select_phase_from_lane_estimates(
+        info=info,
+        executor=executor,
+        observer=None,
+        lane_q_eff=lane_q_eff,
+        lane_down_occ=lane_down_occ,
+        config=AnalyticalPressureConfig(
+            law="spillback_gp", spillback_threshold=40.0, spillback_gamma=0.80
+        ),
+    )
+    assert act_sagp == "rG"
+
+    # MaxPressure subtracts downstream queue (`20 - 25 = -5` < `10 - 1 = 9`) -> picks "rG"
+    act_mp = select_phase_from_lane_estimates(
+        info=info,
+        executor=executor,
+        observer=None,
+        lane_q_eff=lane_q_eff,
+        lane_down_occ=lane_down_occ,
+        lane_down_q=lane_down_q,
+        config=AnalyticalPressureConfig(law="max_pressure", down_occ_weight=0.0, down_queue_weight=1.0),
+    )
+    assert act_mp == "rG"
+
+    # Hysteresis keeps current green state "rG" when scores are nearly tied
+    act_hyst = select_phase_from_lane_estimates(
+        info=info,
+        executor=executor,
+        observer=None,
+        lane_q_eff={"w_0": 10.5, "n_0": 10.0},
+        lane_down_occ={"w_0": 10.0, "n_0": 10.0},
+        config=AnalyticalPressureConfig(law="exact_gp", switch_hysteresis=1.0),
+    )
+    assert act_hyst == "rG"
+
+    with pytest.raises(ValueError, match="Unsupported analytical control law"):
+        select_phase_from_lane_estimates(
+            info=info,
+            executor=executor,
+            observer=None,
+            lane_q_eff=lane_q_eff,
+            lane_down_occ=lane_down_occ,
+            config=AnalyticalPressureConfig(law="invalid_law"),
+        )
