@@ -229,32 +229,104 @@ def paired_three_city_audit(
             continue
 
         n_c = float(len(present_cities))
-        if set(present_cities) == set(CITY_ORDER) and common_seeds["la"] == common_seeds["jinan"]:
-            panel_1 = np.array(
-                [
-                    (
-                        paired_means[("la", candidate_policy, s)]
-                        - paired_means[("la", comp, s)]
-                        + paired_means[("jinan", candidate_policy, s)]
-                        - paired_means[("jinan", comp, s)]
+        if set(present_cities) == set(CITY_ORDER):
+            la_set = set(common_seeds["la"])
+            jn_set = set(common_seeds["jinan"])
+            shared_lj = sorted(la_set & jn_set)
+            only_la = sorted(la_set - jn_set)
+            only_jn = sorted(jn_set - la_set)
+            if shared_lj and not only_la and not only_jn:
+                panel_1 = np.array(
+                    [
+                        (
+                            paired_means[("la", candidate_policy, s)]
+                            - paired_means[("la", comp, s)]
+                            + paired_means[("jinan", candidate_policy, s)]
+                            - paired_means[("jinan", comp, s)]
+                        )
+                        / 3.0
+                        for s in shared_lj
+                    ],
+                    dtype=np.float64,
+                )
+                panel_2 = np.array(
+                    [
+                        (
+                            paired_means[("saltlake", candidate_policy, s)]
+                            - paired_means[("saltlake", comp, s)]
+                        )
+                        / 3.0
+                        for s in common_seeds["saltlake"]
+                    ],
+                    dtype=np.float64,
+                )
+                blocks = [panel_1, panel_2]
+            elif shared_lj:
+                # Preserve exact shared-seed pairing between LA and Jinan even under partial ledgers
+                la_n = float(len(common_seeds["la"]))
+                jn_n = float(len(common_seeds["jinan"]))
+                blocks = [
+                    np.array(
+                        [
+                            (paired_means[("la", candidate_policy, s)] - paired_means[("la", comp, s)])
+                            * (len(shared_lj) / (3.0 * la_n))
+                            + (paired_means[("jinan", candidate_policy, s)] - paired_means[("jinan", comp, s)])
+                            * (len(shared_lj) / (3.0 * jn_n))
+                            for s in shared_lj
+                        ],
+                        dtype=np.float64,
                     )
-                    / 3.0
-                    for s in common_seeds["la"]
-                ],
-                dtype=np.float64,
-            )
-            panel_2 = np.array(
-                [
-                    (
-                        paired_means[("saltlake", candidate_policy, s)]
-                        - paired_means[("saltlake", comp, s)]
+                ]
+                if only_la:
+                    blocks.append(
+                        np.array(
+                            [
+                                (paired_means[("la", candidate_policy, s)] - paired_means[("la", comp, s)])
+                                * (len(only_la) / (3.0 * la_n))
+                                for s in only_la
+                            ],
+                            dtype=np.float64,
+                        )
                     )
-                    / 3.0
-                    for s in common_seeds["saltlake"]
-                ],
-                dtype=np.float64,
-            )
-            blocks = [panel_1, panel_2]
+                if only_jn:
+                    blocks.append(
+                        np.array(
+                            [
+                                (paired_means[("jinan", candidate_policy, s)] - paired_means[("jinan", comp, s)])
+                                * (len(only_jn) / (3.0 * jn_n))
+                                for s in only_jn
+                            ],
+                            dtype=np.float64,
+                        )
+                    )
+                blocks.append(
+                    np.array(
+                        [
+                            (
+                                paired_means[("saltlake", candidate_policy, s)]
+                                - paired_means[("saltlake", comp, s)]
+                            )
+                            / 3.0
+                            for s in common_seeds["saltlake"]
+                        ],
+                        dtype=np.float64,
+                    )
+                )
+            else:
+                blocks = [
+                    np.array(
+                        [
+                            (
+                                paired_means[(c, candidate_policy, s)]
+                                - paired_means[(c, comp, s)]
+                            )
+                            / n_c
+                            for s in common_seeds[c]
+                        ],
+                        dtype=np.float64,
+                    )
+                    for c in present_cities
+                ]
         else:
             blocks = [
                 np.array(

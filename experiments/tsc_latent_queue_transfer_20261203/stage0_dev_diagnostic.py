@@ -253,24 +253,25 @@ def _query_ground_truth_lane_arrays(
     out_q_cache: dict[str, float] = {}
     out_occ_cache: dict[str, float] = {}
 
-    def _out_lane_occ(lid: str) -> float:
+    def _out_lane_occ_pct(lid: str) -> float:
         if lid not in out_occ_cache:
             h = float(sumo_api.lane.getLastStepHaltingNumber(lid))
             v = float(sumo_api.lane.getLastStepVehicleNumber(lid))
-            occ = float(sumo_api.lane.getLastStepOccupancy(lid))
-            out_q_cache[lid] = h + 0.35 * v + 0.025 * occ
-            out_occ_cache[lid] = occ
+            raw_occ = float(sumo_api.lane.getLastStepOccupancy(lid))
+            occ_pct = min(100.0, max(0.0, 100.0 * raw_occ))
+            out_q_cache[lid] = h + 0.35 * v + 0.025 * raw_occ
+            out_occ_cache[lid] = occ_pct
         return out_occ_cache[lid]
 
     for idx, lane in enumerate(lane_ids):
         h = float(sumo_api.lane.getLastStepHaltingNumber(lane))
         v = float(sumo_api.lane.getLastStepVehicleNumber(lane))
-        occ = float(sumo_api.lane.getLastStepOccupancy(lane))
+        raw_occ = float(sumo_api.lane.getLastStepOccupancy(lane))
         mov = max(0.0, v - h)
-        q_eff = h + 0.35 * v + 0.025 * occ
+        q_eff = h + 0.35 * v + 0.025 * raw_occ
 
         outs = in_to_out_lanes.get(lane, ())
-        d_occs = [_out_lane_occ(out_lane) for out_lane in outs]
+        d_occs = [_out_lane_occ_pct(out_lane) for out_lane in outs]
 
         y_halted[idx] = h
         y_moving[idx] = mov
@@ -296,6 +297,7 @@ def _compute_partial_cv_down_q(
     lane_ids: Sequence[str],
     lane_q_eff: Mapping[str, float],
     observer: PartialCvObserver,
+    lane_down_occ: Mapping[str, float] | None = None,
 ) -> dict[str, float]:
     """Estimate downstream effective queue per incoming lane from partial-CV observations."""
     obs_map = observer.observations
@@ -312,11 +314,17 @@ def _compute_partial_cv_down_q(
                 vals.append(float(lane_q_eff[out_lane]))
             elif out_lane in obs_map:
                 o = obs_map[out_lane]
-                vals.append(
-                    max(o.shockwave_queue_est, o.conservation_queue_est)
-                    + 0.35 * max(0.0, (o.cv_veh_count - o.cv_halted_count) / p_cv)
-                    + 0.025 * min(100.0, o.cv_occ_pct / p_cv)
-                )
+                if lane_down_occ is not None and lane in lane_down_occ:
+                    # Convert predicted downstream occupancy (%) to effective downstream vehicle load
+                    occ_pct = min(100.0, max(0.0, float(lane_down_occ[lane])))
+                    est_veh = (occ_pct / 100.0) * (max(float(o.lane_length_m), 5.0) / 5.0)
+                    vals.append(est_veh)
+                else:
+                    vals.append(
+                        max(o.shockwave_queue_est, o.conservation_queue_est)
+                        + 0.35 * max(0.0, (o.cv_veh_count - o.cv_halted_count) / p_cv)
+                        + 0.025 * min(100.0, o.cv_occ_pct / p_cv)
+                    )
         down_q[lane] = float(np.mean(vals)) if vals else 0.0
     return down_q
 
@@ -440,10 +448,17 @@ def run_stage0_cell_worker(task: dict[str, Any]) -> dict[str, Any]:
                     cfg = UNIVERSAL_LAW_SPECS[law_key]
                     if prefix == "oracle":
                         all_in_lanes = observer.incoming_lanes
-                        _, lane_q_eff, lane_down_occ, lane_down_q = (
+                        _, lane_q_eff, lane_down_occ_pct, lane_down_q = (
                             _query_ground_truth_lane_arrays(
                                 sumo_api, all_in_lanes, observer.in_to_out_lanes
                             )
+                        )
+                        # Exact GP uses raw SUMO [0,1] occupancy fraction to match frozen _oracle_gp_phase bit-for-bit;
+                        # spillback_gp uses true [0,100]% occupancy percentage matching spillback_threshold (e.g., 35-40%).
+                        lane_down_occ = (
+                            {k: v / 100.0 for k, v in lane_down_occ_pct.items()}
+                            if cfg.law == "exact_gp"
+                            else lane_down_occ_pct
                         )
                     elif prefix == "cons":
                         bundle = extract_lane_mechanism_features(
@@ -517,7 +532,7 @@ def run_stage0_cell_worker(task: dict[str, Any]) -> dict[str, Any]:
                         )
                         for l in lanes:
                             total_lane_steps += 1
-                            if float(sumo_api.lane.getLastStepOccupancy(l)) >= 40.0:
+                            if 100.0 * float(sumo_api.lane.getLastStepOccupancy(l)) >= 40.0:
                                 spillback_lane_steps += 1
 
             pending_end = int(len(sumo_api.simulation.getPendingVehicles()))

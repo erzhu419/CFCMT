@@ -77,13 +77,17 @@ from experiments.tsc_latent_queue_transfer_20261203.stats_audit import (
 
 CLOSED_LOOP_POLICIES: tuple[str, ...] = (
     "oracle_gp",
+    "oracle_mp",
     "oracle_sagp",
     "cons_gp",
     "maxred_cons_gp",
+    "cons_mp",
     "cons_sagp",
     "cfcmt_lq_b0_gp",
+    "cfcmt_lq_b0_mp",
     "cfcmt_lq_b0_sagp",
     "cfcmt_lq_fs30m_gp",
+    "cfcmt_lq_fs30m_mp",
     "cfcmt_lq_fs30m_sagp",
     "cfcmt_lq_fs60m_sagp",
     "dense_h2o_lq_b0_sagp",
@@ -304,13 +308,19 @@ def eval_closed_loop_cell_worker(task: dict[str, Any]) -> dict[str, Any]:
                 now_t = float(sumo_api.simulation.getTime())
                 oracle = policy.startswith("oracle_")
                 if oracle:
-                    _, lane_q, out_occ_cache, out_q_cache = _query_ground_truth_lane_arrays(sumo_api, observer.incoming_lanes, observer.in_to_out_lanes)
-                    lane_docc, lane_dq = out_occ_cache, out_q_cache
+                    _, lane_q, out_occ_pct_cache, out_q_cache = _query_ground_truth_lane_arrays(sumo_api, observer.incoming_lanes, observer.in_to_out_lanes)
+                    lane_docc = {k: v / 100.0 for k, v in out_occ_pct_cache.items()} if cfg.law == "exact_gp" else out_occ_pct_cache
+                    lane_dq = out_q_cache
                 else:
                     b = extract_lane_mechanism_features(infos=infos, observer=observer, up_nb=up_nb, down_nb=down_nb)
                     pred = compute_physics_baseline_estimates(b, observer) if model is None else model.predict(b)
                     lane_q, lane_docc = pred.to_q_eff_map(), pred.to_down_occ_map()
-                    lane_dq = _compute_partial_cv_down_q(b.lane_ids, lane_q, observer)
+                    lane_dq = _compute_partial_cv_down_q(
+                        b.lane_ids,
+                        lane_q,
+                        observer,
+                        lane_down_occ=lane_docc if model is not None else None,
+                    )
                 for tls_id in sorted(infos):
                     act = select_phase_from_lane_estimates(
                         info=infos[tls_id], executor=executors[tls_id], observer=observer,
@@ -336,7 +346,7 @@ def eval_closed_loop_cell_worker(task: dict[str, Any]) -> dict[str, Any]:
                         pending_c.append(float(len(sumo_api.simulation.getPendingVehicles())))
                         for l in lanes:
                             total_steps += 1
-                            if float(sumo_api.lane.getLastStepOccupancy(l)) >= 40.0:
+                            if 100.0 * float(sumo_api.lane.getLastStepOccupancy(l)) >= 40.0:
                                 spill_steps += 1
             demand_pop = departed + int(len(sumo_api.simulation.getPendingVehicles()))
             audit = aggregate_phase_audits(executors)
@@ -471,11 +481,19 @@ def run_fit_models(*, data_dir: Path, result_dir: Path, p_cv: float = 0.10, adap
 
 def _policy_spec(policy: str, family: str, models_dir: Path, sagp_cfg: AnalyticalPressureConfig) -> tuple[AnalyticalPressureConfig, Path | None]:
     gp_cfg = AnalyticalPressureConfig(law="exact_gp", down_occ_weight=0.02, use_maxred=False)
+    mp_cfg = AnalyticalPressureConfig(law="max_pressure", down_occ_weight=0.0, down_queue_weight=1.0, use_maxred=False)
     maxred_cfg = AnalyticalPressureConfig(law="exact_gp", down_occ_weight=0.02, use_maxred=True)
-    cfg = maxred_cfg if policy == "maxred_cons_gp" else (sagp_cfg if policy.endswith("_sagp") else gp_cfg)
+    if policy == "maxred_cons_gp":
+        cfg = maxred_cfg
+    elif policy.endswith("_sagp"):
+        cfg = sagp_cfg
+    elif policy.endswith("_mp"):
+        cfg = mp_cfg
+    else:
+        cfg = gp_cfg
     mapping = {
-        "cfcmt_lq_b0_gp": "cfcmt_lq_b0.pkl", "cfcmt_lq_b0_sagp": "cfcmt_lq_b0.pkl",
-        "cfcmt_lq_fs30m_gp": f"cfcmt_lq_fs30m_{family}.pkl", "cfcmt_lq_fs30m_sagp": f"cfcmt_lq_fs30m_{family}.pkl",
+        "cfcmt_lq_b0_gp": "cfcmt_lq_b0.pkl", "cfcmt_lq_b0_mp": "cfcmt_lq_b0.pkl", "cfcmt_lq_b0_sagp": "cfcmt_lq_b0.pkl",
+        "cfcmt_lq_fs30m_gp": f"cfcmt_lq_fs30m_{family}.pkl", "cfcmt_lq_fs30m_mp": f"cfcmt_lq_fs30m_{family}.pkl", "cfcmt_lq_fs30m_sagp": f"cfcmt_lq_fs30m_{family}.pkl",
         "cfcmt_lq_fs60m_sagp": f"cfcmt_lq_fs60m_{family}.pkl",
         "dense_h2o_lq_b0_sagp": "dense_h2o_lq_b0.pkl",
         "target_only_lq_fs30m_sagp": f"target_only_lq_fs30m_{family}.pkl",
@@ -590,6 +608,10 @@ def run_eval_closed_loop(
             fmap = {pool.submit(worker_fn, task): (ckpt, metadata) for ckpt, metadata, task in pending}
             for fut in as_completed(fmap):
                 row = fut.result()
+                for metric_k in ("mean_waiting_sec", "system_vehicle_hours", "completion_ratio"):
+                    val = float(row.get(metric_k, float("nan")))
+                    if not math.isfinite(val):
+                        raise ValueError(f"Refusing to checkpoint non-finite {metric_k}={val!r} for {row}")
                 ckpt, metadata = fmap[fut]
                 with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=ckpt_dir, suffix=".tmp", delete=False) as fh:
                     temp_path = Path(fh.name)
@@ -606,15 +628,17 @@ def run_eval_closed_loop(
 
     completed.extend(frozen_rows)
     tables = build_city_summary_tables(completed)
-    baselines = ("cons_gp", "maxred_cons_gp", "cons_sagp", "dense_h2o_lq_b0_sagp", "target_only_lq_fs30m_sagp", "source_placebo_lq_b0_sagp")
+    baselines = ("cons_gp", "maxred_cons_gp", "cons_mp", "cons_sagp", "dense_h2o_lq_b0_sagp", "target_only_lq_fs30m_sagp", "source_placebo_lq_b0_sagp")
     if any(row["policy"] == "mplight_cv_ep16" for row in frozen_rows):
         baselines += ("mplight_cv_ep16",)
     paired = {
         cand: paired_three_city_audit(completed, candidate_policy=cand, comparator_policies=baselines)
         for cand in (
             "cfcmt_lq_b0_gp",
+            "cfcmt_lq_b0_mp",
             "cfcmt_lq_b0_sagp",
             "cfcmt_lq_fs30m_gp",
+            "cfcmt_lq_fs30m_mp",
             "cfcmt_lq_fs30m_sagp",
             "cfcmt_lq_fs60m_sagp",
         )

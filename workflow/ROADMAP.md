@@ -44,13 +44,13 @@ At decision epoch $t$ ($\Delta t = 10\text{ s}$), using **strictly causal `Parti
 > **Shared Clearance Safety Contract (Consistent with Frozen T-ITS Benchmark)**: All adaptive controllers (both analytical baselines and learned estimators) score candidate phases strictly from `PartialCvObserver` (`p_cv`) telemetry with zero unequipped-vehicle leakage, while sharing the identical `SafePhaseExecutor` safety layer which checks internal junction lane occupancy solely for all-red clearance extension (never phase scoring).
 
 ### 2.3 Physical Sandwich Projection (Zero-Collapse Safety Invariant)
-Every predicted physical state is projected onto deterministic, observed-CV-consistent physical bounds:
-$$\hat{N}_{\mathrm{halted}}(\ell,t) = \operatorname{clip}\!\Big(\hat{q}_{\mathrm{phys}}(\ell,t) + \Delta\hat{N}_{\mathrm{halted}},\; \max\!\big(h_\ell^{\mathrm{CV}}, d_{\max,\ell}^{\mathrm{CV}}/L_{\mathrm{jam}}\big),\; \frac{L_\ell}{L_{\mathrm{jam}}}\Big)$$
-$$\hat{N}_{\mathrm{moving}}(\ell,t) = \operatorname{clip}\!\Big(\hat{n}_{\mathrm{mov,phys}}(\ell,t) + \Delta\hat{N}_{\mathrm{moving}},\; n_\ell^{\mathrm{CV}} - h_\ell^{\mathrm{CV}},\; \max\!\big(0, \frac{L_\ell}{L_{\mathrm{jam}}} - \hat{N}_{\mathrm{halted}}(\ell,t)\big)\Big)$$
+Every predicted physical state is projected onto deterministic, observed-CV-consistent joint physical bounds (reserving observed moving lower bound $\underline{n}_{\mathrm{mov}}^\mathrm{CV} = n_\ell^{\mathrm{CV}} - h_\ell^{\mathrm{CV}}$ before clipping halted demand so $\hat{N}_{\mathrm{halted}} + \hat{N}_{\mathrm{moving}} \le L_\ell/L_{\mathrm{jam}}$ whenever observed counts are feasible):
+$$\hat{N}_{\mathrm{halted}}(\ell,t) = \operatorname{clip}\!\Big(\hat{q}_{\mathrm{phys}}(\ell,t) + \Delta\hat{N}_{\mathrm{halted}},\; \underline{q}_\ell^{\mathrm{CV}}(t),\; \max\!\big(\underline{q}_\ell^{\mathrm{CV}}(t),\; \frac{L_\ell}{L_{\mathrm{jam}}} - \underline{n}_{\mathrm{mov}}^\mathrm{CV}(t)\big)\Big)$$
+$$\hat{N}_{\mathrm{moving}}(\ell,t) = \operatorname{clip}\!\Big(\hat{n}_{\mathrm{mov,phys}}(\ell,t) + \Delta\hat{N}_{\mathrm{moving}},\; \underline{n}_{\mathrm{mov}}^\mathrm{CV}(t),\; \max\!\big(\underline{n}_{\mathrm{mov}}^\mathrm{CV}(t),\; \frac{L_\ell}{L_{\mathrm{jam}}} - \hat{N}_{\mathrm{halted}}(\ell,t)\big)\Big)$$
 $$\hat{O}_{\mathrm{down}}(\ell,t) = \operatorname{clip}\!\Big(\hat{o}_{\mathrm{phys,down}}(\ell,t) + \Delta\hat{O}_{\mathrm{down}},\; o_{\mathrm{down}}^{\mathrm{CV}},\; 100.0\Big)$$
-Reconstructed effective lane demand matches `Oracle-GP` exactly when estimation error is zero:
-$$\hat{q}_{\mathrm{eff}}(\ell,t) = 1.35\,\hat{N}_{\mathrm{halted}}(\ell,t) + 0.35\,\hat{N}_{\mathrm{moving}}(\ell,t) + 0.025\,\hat{O}_{\mathrm{lane}}(\ell,t)$$
-where $\hat{O}_{\mathrm{lane}}(\ell,t) = \min(100, 100\cdot 5.0\cdot(\hat{N}_{\mathrm{halted}}+\hat{N}_{\mathrm{moving}})/L_\ell)$.
+Reconstructed effective lane demand aligns with SUMO's `Oracle-GP` occupancy fraction (`getLastStepOccupancy` $\in [0, 1]$):
+$$\hat{q}_{\mathrm{eff}}(\ell,t) = 1.35\,\hat{N}_{\mathrm{halted}}(\ell,t) + 0.35\,\hat{N}_{\mathrm{moving}}(\ell,t) + 0.025\,\hat{o}_{\mathrm{frac}}(\ell,t)$$
+where $\hat{o}_{\mathrm{frac}}(\ell,t) = \min\!\big(1.0,\; 5.0\cdot(\hat{N}_{\mathrm{halted}}+\hat{N}_{\mathrm{moving}})/L_\ell\big)$ (approximating measured SUMO occupancy fraction when vehicles have nominal length $5.0\text{ m}$).
 
 ### 2.4 Universal Analytical Control Laws (Strict Fair Ablation)
 No per-target-city tuning! Every analytical law is tested identically across ALL cities and paired with BOTH pure physics (`Cons-*`) and transferred latent states (`CFCMT-LQ-*`):

@@ -316,8 +316,8 @@ def test_reconstruct_effective_lane_demand_matches_oracle_formula() -> None:
 
     q_eff = reconstruct_effective_lane_demand(n_h, n_m, lengths)
     n_tot = n_h + n_m
-    occ = np.clip(100.0 * 5.0 * n_tot / lengths, 0.0, 100.0)
-    oracle_formula = n_h + 0.35 * n_tot + 0.025 * occ
+    occ_frac = np.clip(5.0 * n_tot / lengths, 0.0, 1.0)
+    oracle_formula = n_h + 0.35 * n_tot + 0.025 * occ_frac
     np.testing.assert_allclose(q_eff, oracle_formula, rtol=0.0, atol=1e-12)
 
 
@@ -777,7 +777,7 @@ def test_oracle_gp_shared_inlet_uses_only_green_movement_exits() -> None:
             speeds=dict.fromkeys(lane_ids, 10.0),
             halted={"inlet": 4.0, "busy_exit": 8.0, "clear_exit": 0.0},
             vehs={"inlet": 6.0, "busy_exit": 10.0, "clear_exit": 0.0},
-            occ={"inlet": 30.0, "busy_exit": 80.0, "clear_exit": 0.0},
+            occ={"inlet": 0.30, "busy_exit": 0.80, "clear_exit": 0.0},
         ),
         trafficlight=_MockTlsApi({"T0": "Gr"}),
         vehicle=_MockVehApi({}, {}),
@@ -792,15 +792,16 @@ def test_oracle_gp_shared_inlet_uses_only_green_movement_exits() -> None:
         sumo_api, info.incoming_lanes, observer.in_to_out_lanes
     )
     assert out_occ == {"busy_exit": 80.0, "clear_exit": 0.0}
-    assert out_q == {"busy_exit": 13.5, "clear_exit": 0.0}
+    assert out_q == {"busy_exit": pytest.approx(11.52), "clear_exit": 0.0}
     assert labels["down_occ"].tolist() == [40.0]
 
     expected = _oracle_gp_phase(sumo_api, info, executor, mode="oracle_gp")
     assert expected == "rG"
+    out_occ_frac = {k: v / 100.0 for k, v in out_occ.items()}
     for by_out_lane in (None, True):
         actual = select_phase_from_lane_estimates(
             info=info, executor=executor, observer=observer, lane_q_eff=q_eff,
-            lane_down_occ=out_occ, lane_down_q=out_q, downstream_by_out_lane=by_out_lane,
+            lane_down_occ=out_occ_frac, lane_down_q=out_q, downstream_by_out_lane=by_out_lane,
         )
         assert actual == expected
 

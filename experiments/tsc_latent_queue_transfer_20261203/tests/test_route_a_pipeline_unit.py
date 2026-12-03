@@ -57,13 +57,17 @@ def _mock_eval_worker(task: dict[str, Any]) -> dict[str, Any]:
     fam_base = {"la": 42.0, "jinan": 58.0, "saltlake": 75.0}[fam]
     pol_offset = {
         "oracle_gp": -14.0,
+        "oracle_mp": -15.0,
         "oracle_sagp": -16.0,
         "cons_gp": 8.0,
         "maxred_cons_gp": 6.5,
+        "cons_mp": 6.0,
         "cons_sagp": 5.5,
         "cfcmt_lq_b0_gp": 1.0,
+        "cfcmt_lq_b0_mp": -1.0,
         "cfcmt_lq_b0_sagp": -2.0,
         "cfcmt_lq_fs30m_gp": -0.5,
+        "cfcmt_lq_fs30m_mp": -3.0,
         "cfcmt_lq_fs30m_sagp": -4.0,
         "cfcmt_lq_fs60m_sagp": -4.5,
         "dense_h2o_lq_b0_sagp": 2.5,

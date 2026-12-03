@@ -46,6 +46,10 @@ HALTED_FEATURE_NAMES: tuple[str, ...] = (
     "has_cv_flag",
     "has_halted_cv_flag",
     "down_cons_q_ratio",
+    "freeflow_tt",
+    "expected_ff_moving",
+    "cv_occ_inv_p",
+    "down_cv_halted_inv_p",
 )
 
 MOVING_FEATURE_NAMES: tuple[str, ...] = (
@@ -124,16 +128,19 @@ def reconstruct_effective_lane_demand(
     n_moving: np.ndarray | Sequence[float],
     lane_lengths: np.ndarray | Sequence[float],
 ) -> np.ndarray:
-    """Reconstruct effective lane demand matching `Oracle-GP` (`1.35*N_h + 0.35*N_m + 0.025*O`)."""
+    """Reconstruct effective lane demand matching `Oracle-GP` (`1.35*N_h + 0.35*N_m + 0.025*O_frac`).
+
+    SUMO's `lane.getLastStepOccupancy` returns occupancy as a fraction in `[0, 1]`.
+    """
     h = np.asarray(n_halted, dtype=np.float64)
     m = np.asarray(n_moving, dtype=np.float64)
     lengths = np.maximum(np.asarray(lane_lengths, dtype=np.float64), 5.0)
-    occ_lane = np.clip(
-        100.0 * VEH_EFFECTIVE_LENGTH_M * (h + m) / lengths,
+    occ_frac = np.clip(
+        VEH_EFFECTIVE_LENGTH_M * (h + m) / lengths,
         0.0,
-        100.0,
+        1.0,
     )
-    return 1.35 * h + 0.35 * m + 0.025 * occ_lane
+    return 1.35 * h + 0.35 * m + 0.025 * occ_frac
 
 
 def _resolve_incoming_lanes(infos: Mapping[str, Any], observer: Any) -> tuple[str, ...]:
