@@ -507,5 +507,10 @@ def test_preconf_fail_closed_guards_and_pooled_quantiles(tmp_path: Path, monkeyp
     assert c_out["by_policy"]["cfcmt_lq_fs30m_mp"]["collapse_draws"] == 0
     assert c_out["by_policy"]["cfcmt_lq_fs30m_mp"]["across_draw_mean_wait_s"] == pytest.approx(131.0)
     assert c_out["by_policy"]["cfcmt_lq_fs30m_mp"]["delta_vs_b0_wait_s"] == pytest.approx(-1.0)
-    d_out = summarize_experiment_d_penetration({0.05: draw_summ[0], 0.10: draw_summ[1]})
+    d_out = summarize_experiment_d_penetration(
+        {
+            0.05: {**draw_summ[0], "eval_split": "virgin", "p_cv": 0.05},
+            0.10: {**draw_summ[1], "eval_split": "virgin", "p_cv": 0.10},
+        }
+    )
     assert d_out["p_cv_grid"] == [0.05, 0.1]

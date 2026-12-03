@@ -103,11 +103,11 @@ class EmpiricalBayesMechanismAdapter:
             return self.a * d + b_eff
         return self.a * d + self.b
 
-    def to_dict(self) -> dict[str, float | str | bool]:
+    def to_dict(self) -> dict[str, float | str | bool | None]:
         best_cand = (
             float(self.oof_mse_best_candidate)
             if self.oof_mse_best_candidate is not None
-            else float(self.oof_mse_after)
+            else None
         )
         return {
             "mechanism": self.mechanism,

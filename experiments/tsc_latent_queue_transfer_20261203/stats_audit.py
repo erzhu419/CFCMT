@@ -380,6 +380,7 @@ def paired_family_audit(
     n_bootstrap: int = 10_000,
     rng_seed: int = 20261119,
     non_inferiority_margin: float | None = None,
+    non_inferiority_labels: frozenset[str] | None = None,
 ) -> dict[str, Any]:
     """Run one joint Holm-Bonferroni family over explicit `(label, candidate, comparator)` pairs."""
     target_cities = [c for c in cities if c in CITY_ORDER]
@@ -491,7 +492,11 @@ def paired_family_audit(
                 "ci95": [round(float(intervals[i, 0]), 4), round(float(intervals[i, 1]), 4)],
                 "raw_p": float(raw_p[i]),
             }
-            if non_inferiority_margin is not None and m == "mean_waiting_sec":
+            if (
+                non_inferiority_margin is not None
+                and m == "mean_waiting_sec"
+                and (non_inferiority_labels is None or label in non_inferiority_labels)
+            ):
                 m_rec["non_inferiority_margin"] = float(non_inferiority_margin)
                 m_rec["non_inferior_ci95"] = bool(float(intervals[i, 1]) <= float(non_inferiority_margin))
             entry[m] = m_rec
@@ -565,16 +570,16 @@ def build_pre_registered_confirmation_audits(
     sub_a_rows = [r for r in rows if int(r["seed"]) in LEGACY_BENCHMARK_SEEDS]
     sub_b_rows = [r for r in rows if int(r["seed"]) in UNTOUCHED_REPLICATION_SEEDS]
 
-    fam2_source = sub_a_rows if sub_a_rows else rows
-    fam2 = paired_family_audit(
-        fam2_source,
-        pair_specs=FAMILY2_FROZEN_RL_PAIRS,
-        cities=CITY_ORDER,
-        n_bootstrap=n_bootstrap,
-        rng_seed=rng_seed,
-    )
-    if fam2["comparisons"]:
-        out["family2_frozen_rl_ep16_10seed"] = fam2
+    if sub_a_rows:
+        fam2 = paired_family_audit(
+            sub_a_rows,
+            pair_specs=FAMILY2_FROZEN_RL_PAIRS,
+            cities=CITY_ORDER,
+            n_bootstrap=n_bootstrap,
+            rng_seed=rng_seed,
+        )
+        if fam2["comparisons"]:
+            out["family2_frozen_rl_ep16_10seed"] = fam2
 
     fam3 = paired_family_audit(
         rows,
@@ -583,6 +588,14 @@ def build_pre_registered_confirmation_audits(
         n_bootstrap=n_bootstrap,
         rng_seed=rng_seed,
         non_inferiority_margin=5.0,
+        non_inferiority_labels=frozenset(
+            (
+                "la_b0_mp_vs_cons_mp",
+                "la_b0_mp_vs_source_placebo_mp",
+                "la_b0_mp_vs_cons_sagp",
+                "la_fs60m_sagp_vs_cons_sagp",
+            )
+        ),
     )
     if fam3["comparisons"]:
         out["family3_la_precision"] = fam3
@@ -637,6 +650,12 @@ def summarize_experiment_c_draws(
     }
     by_policy: dict[str, Any] = {}
     draw_ids = sorted(int(d) for d in draw_summaries)
+    if not draw_ids or any(d not in (0, 1, 2) for d in draw_ids):
+        raise ValueError(f"Experiment C requires draw indices in {{0, 1, 2}}, got {draw_ids}")
+    for d in draw_ids:
+        summ = draw_summaries[d]
+        if not summ.get("rows"):
+            raise ValueError(f"Experiment C draw {d} summary contains zero cell rows.")
     for pol in policies:
         per_draw: dict[str, Any] = {}
         waits: list[float] = []
@@ -722,9 +741,17 @@ def summarize_experiment_d_penetration(
     penetration_summaries: Mapping[float, Mapping[str, Any]],
 ) -> dict[str, Any]:
     """Summarize nested CV penetration sweep `p_cv ∈ {0.05, 0.10, 0.20, 0.50, 1.00}`."""
+    if not penetration_summaries:
+        raise ValueError("Experiment D requires at least one penetration summary.")
     by_p_cv: dict[str, Any] = {}
     for p_val in sorted(float(p) for p in penetration_summaries):
         summ = penetration_summaries[p_val]
+        if "p_cv" in summ and abs(float(summ["p_cv"]) - p_val) > 1e-6:
+            raise ValueError(f"Experiment D penetration mismatch: key {p_val} vs receipt p_cv={summ['p_cv']}")
+        if "eval_split" in summ and str(summ["eval_split"]).strip().lower() != "virgin":
+            raise ValueError(f"Experiment D requires virgin summaries, got eval_split={summ['eval_split']!r}")
+        if not summ.get("rows"):
+            raise ValueError(f"Experiment D p_cv={p_val} summary contains zero cell rows.")
         by_p_cv[f"{p_val:.2f}"] = {
             "p_cv": p_val,
             "equal_weight_3city": summ.get("city_tables", {}).get("equal_weight_3city", {}),

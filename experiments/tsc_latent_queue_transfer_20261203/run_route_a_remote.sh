@@ -15,7 +15,7 @@ FROZEN_RL_JSON=${FROZEN_RL_JSON:-}
 CONFIRMATION_MODE=${CONFIRMATION_MODE:-none}
 POLICIES=${POLICIES:-}
 PCV_TAG=$(awk -v p="$P_CV" 'BEGIN { printf "p%d", int(p*100 + 0.5) }')
-RESULT_DIR=${4:-${WORK_BASE}/CFCMT_route_a_latent_queue_20261203/results/${EVAL_SPLIT}_${PCV_TAG}_d${ADAPT_DRAW_INDEX}}
+RESULT_DIR=${4:-${WORK_BASE}/CFCMT_route_a_latent_queue_20261203/results/${EVAL_SPLIT}_${CONFIRMATION_MODE}_${PCV_TAG}_d${ADAPT_DRAW_INDEX}}
 
 mkdir -p "$DATA_DIR/logs" "$RESULT_DIR"
 

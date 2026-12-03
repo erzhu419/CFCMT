@@ -178,7 +178,10 @@ def _validate_dataset_schema(
     if expected_seeds is not None:
         if "seed_ids" not in ds:
             raise ValueError(f"{context}: missing required 'seed_ids' array for provenance check.")
-        raw_seeds = np.asarray(ds["seed_ids"], dtype=np.float64)
+        raw_obj = np.asarray(ds["seed_ids"])
+        if np.iscomplexobj(raw_obj):
+            raise ValueError(f"{context}: complex seed_ids are forbidden.")
+        raw_seeds = raw_obj.astype(np.float64, copy=False)
         if raw_seeds.size == 0 or not np.all(np.isfinite(raw_seeds)) or not np.all(raw_seeds == np.floor(raw_seeds)):
             raise ValueError(f"{context}: malformed or non-integer seed_ids encountered.")
         found = {int(s) for s in np.unique(raw_seeds)}
@@ -506,6 +509,15 @@ def run_fit_models(*, data_dir: Path, result_dir: Path, p_cv: float = 0.10, adap
         src_ds = {k: s_npz[k] for k in s_npz.files}
     _validate_dataset_schema(src_ds, context="source_passive", expected_seeds=SOURCE_SEEDS)
 
+    expected_adapt_seeds = resolve_adaptation_seeds(adapt_draw_index)
+    for fam in TARGET_FAMILIES:
+        t_check = ds_dir / f"target_adapt_{fam}_{ptag}_d{adapt_draw_index}.npz"
+        if not t_check.is_file():
+            raise FileNotFoundError(
+                f"Missing required target adaptation dataset for family {fam!r}: {t_check}. "
+                "Refusing to write partial models or leave stale few-shot models in place."
+            )
+
     cfcmt_b0 = FactoredLatentQueueEstimator().fit(src_ds, random_state=random_state)
     dense_b0 = DenseH2OLatentQueueEstimator().fit(src_ds, random_state=random_state)
     deconf_dense_b0 = DeconfoundedDenseH2OLatentQueueEstimator().fit(src_ds, random_state=random_state)
@@ -703,6 +715,8 @@ def _validate_confirmation_contract(
     control_law_json: Path | None,
     sagp_cfg: AnalyticalPressureConfig,
     frozen_rl_json: Path | None,
+    policies: Sequence[str] = CLOSED_LOOP_POLICIES,
+    runtime_sumo_ver: str | None = None,
 ) -> None:
     if confirmation_mode == "none":
         return
@@ -717,10 +731,14 @@ def _validate_confirmation_contract(
             raise ValueError(f"main_20seed requires p_cv=0.10, got {p_cv}")
         if int(adapt_draw_index) != -1:
             raise ValueError(f"main_20seed requires adapt_draw_index=-1, got {adapt_draw_index}")
-        if sagp_cfg.law != "spillback_gp" or abs(float(sagp_cfg.down_queue_weight) - 0.75) > 1e-9:
+        if set(policies) != set(CLOSED_LOOP_POLICIES):
+            raise ValueError(f"main_20seed requires all {len(CLOSED_LOOP_POLICIES)} policies for exact Holm families.")
+        if sagp_cfg != UNIVERSAL_LAW_SPECS["sagp_strong"]:
             raise ValueError(
-                f"main_20seed requires frozen Stage-0 sagp_strong (down_queue_weight=0.75), got {sagp_cfg}"
+                f"main_20seed requires exact frozen Stage-0 sagp_strong {UNIVERSAL_LAW_SPECS['sagp_strong']}, got {sagp_cfg}"
             )
+        if runtime_sumo_ver is not None and runtime_sumo_ver != "mock_worker" and runtime_sumo_ver != "1.22.0":
+            raise ValueError(f"main_20seed requires exact SUMO 1.22.0 parity, got {runtime_sumo_ver!r}")
         if frozen_rl_json is None:
             raise ValueError("main_20seed requires --frozen-rl-json for exact 60/60 ep16 pairing.")
     elif confirmation_mode == "exp_c_draw":
@@ -750,12 +768,18 @@ def run_eval_closed_loop(
     worker_fn: Any = eval_closed_loop_cell_worker,
 ) -> dict[str, Any]:
     """Run closed-loop target evaluation and write compact summary + `version_report.md`."""
+    eval_split = str(eval_split).strip().lower()
     d_dir, r_dir = validate_data_and_result_dirs(data_dir, result_dir)
     if eval_split == "virgin" and control_law_json is None:
         raise ValueError(
             "Virgin confirmation unconditionally requires an explicit validated --control-law-json from Stage-0."
         )
     sagp_cfg = load_control_law_config(control_law_json)
+    runtime_sumo_ver = (
+        _detect_runtime_sumo_version()
+        if worker_fn is eval_closed_loop_cell_worker
+        else "mock_worker"
+    )
     _validate_confirmation_contract(
         confirmation_mode=confirmation_mode,
         eval_split=eval_split,
@@ -765,16 +789,13 @@ def run_eval_closed_loop(
         control_law_json=control_law_json,
         sagp_cfg=sagp_cfg,
         frozen_rl_json=frozen_rl_json,
+        policies=policies,
+        runtime_sumo_ver=runtime_sumo_ver,
     )
     ptag = _p_tag(p_cv)
     m_dir = d_dir / "models" / f"{ptag}_d{adapt_draw_index}"
     ckpt_dir = d_dir / f"eval_ckpts_{eval_split}_{ptag}_d{adapt_draw_index}"
     ckpt_dir.mkdir(parents=True, exist_ok=True)
-    runtime_sumo_ver = (
-        _detect_runtime_sumo_version()
-        if worker_fn is eval_closed_loop_cell_worker
-        else "mock_worker"
-    )
     target_scens = resolve_target_scenarios(staged_scenarios_dir=staged_scenarios_dir, ext_targets_dir=ext_targets_dir, must_exist=True)
 
     tasks: list[tuple[Path, dict[str, Any], dict[str, Any]]] = []
@@ -820,7 +841,7 @@ def run_eval_closed_loop(
             raise ValueError(f"main_20seed requires exact 60 benchmark cells, got {len(bench_cells)}")
         frozen_rows = _load_frozen_rl_rows(
             frozen_rl_json,
-            eval_cells=eval_cells,
+            eval_cells=bench_cells,
             p_cv=p_cv,
             require_complete_cells=bench_cells if (confirmation_mode == "main_20seed" or len(bench_cells) == 60) else None,
         )
