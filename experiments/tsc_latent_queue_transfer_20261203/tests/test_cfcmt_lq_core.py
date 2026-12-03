@@ -943,3 +943,28 @@ def test_red_gated_adaptation_never_injects_positive_green_floor() -> None:
     assert np.all(r_mask)
     np.testing.assert_allclose(est.adapters_["halted"].transform(d_zero, active_red_mask=g_mask), 0.0, atol=1e-12)
     np.testing.assert_allclose(est.adapters_["halted"].transform(d_zero, active_red_mask=r_mask), est.adapters_["halted"].b, atol=1e-12)
+
+
+def test_empirical_bayes_oof_admission_threshold_guards_marginal_noise() -> None:
+    """Marginal (<5%) OOF MSE shifts must keep zero-shot prior `(a=1, b=0)` cleanly."""
+    rng = np.random.default_rng(123)
+    n = 400
+    d = rng.normal(0.0, 2.0, size=n)
+    anc = rng.uniform(2.0, 8.0, size=n)
+    lo = np.zeros(n)
+    hi = np.full(n, 30.0)
+    groups = np.array([5057 if i < n // 2 else 6067 for i in range(n)])
+    # Tiny 1-2% bias shift buried in noise -> must stay at zero-shot prior (1.0, 0.0)
+    y_tiny = np.clip(anc + d + 0.15 + rng.normal(0.0, 1.5, size=n), lo, hi)
+    ad_tiny = model_mod.fit_empirical_bayes_mechanism_adapter(
+        mechanism="halted", delta_src=d, anchor=anc, y_true=y_tiny, lb=lo, ub=hi, group_ids=groups
+    )
+    assert ad_tiny.a == 1.0 and ad_tiny.b == 0.0
+
+    # Clear systematic shift (>15% OOF gain) -> must adapt cleanly
+    y_big = np.clip(anc + 1.4 * d + 1.5 + rng.normal(0.0, 0.5, size=n), lo, hi)
+    ad_big = model_mod.fit_empirical_bayes_mechanism_adapter(
+        mechanism="halted", delta_src=d, anchor=anc, y_true=y_big, lb=lo, ub=hi, group_ids=groups
+    )
+    assert ad_big.a > 1.2 and ad_big.b > 1.0
+    assert ad_big.oof_mse_after < 0.95 * ad_big.oof_mse_before

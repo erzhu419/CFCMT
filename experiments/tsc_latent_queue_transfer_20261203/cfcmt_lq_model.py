@@ -175,6 +175,9 @@ def _build_two_fold_masks(
     return [(~val0, val0), (~val1, val1)]
 
 
+DEFAULT_MIN_REL_OOF_IMPROVEMENT: float = 0.05
+
+
 def fit_empirical_bayes_mechanism_adapter(
     *,
     mechanism: str,
@@ -187,6 +190,7 @@ def fit_empirical_bayes_mechanism_adapter(
     shrinkage_grid: Sequence[float] = DEFAULT_SHRINKAGE_GRID,
     refit_upper_bound: np.ndarray | None = None,
     gate_positive_bias_to_active_red: bool = False,
+    min_rel_oof_improvement: float = DEFAULT_MIN_REL_OOF_IMPROVEMENT,
 ) -> EmpiricalBayesMechanismAdapter:
     """Select shrinkage `lambda` via 2-fold OOF sandwiched MSE and refit on full target sample."""
     d = np.asarray(delta_src, dtype=np.float64).ravel()
@@ -237,7 +241,8 @@ def fit_empirical_bayes_mechanism_adapter(
             best_oof_mse = oof_mse
             best_lam = float(lam)
 
-    if best_oof_mse >= mse_before - 1e-12:
+    required_oof_mse = mse_before * (1.0 - max(float(min_rel_oof_improvement), 0.0))
+    if best_oof_mse >= required_oof_mse - 1e-12:
         return EmpiricalBayesMechanismAdapter(
             mechanism=mechanism,
             a=1.0,
