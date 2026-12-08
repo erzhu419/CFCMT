@@ -1,0 +1,645 @@
+\documentclass[journal]{IEEEtran}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb,amsfonts,amsthm}
+\usepackage[ruled,linesnumbered]{algorithm2e}
+\usepackage{array,booktabs,multirow,threeparttable}
+\usepackage{graphicx,cite,url}
+\usepackage{stfloats}
+\usepackage[pagebackref=false]{hyperref}
+\graphicspath{{figures/}}
+
+\newcommand{\method}{CFCMT}
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\ind}{\mathbf{1}}
+\DeclareMathOperator*{\argmin}{arg\,min}
+\DeclareMathOperator*{\argmax}{arg\,max}
+\DeclareMathOperator{\RMS}{RMS}
+\DeclareMathOperator{\clip}{clip}
+
+\newtheorem{proposition}{Proposition}
+\newtheorem{remark}{Remark}
+
+\hyphenation{op-tical net-works semi-conduc-tor IEEE-Xplore coun-ter-fac-tual pen-e-tra-tion ob-serv-abil-i-ty}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue,
+  citecolor=blue,
+  urlcolor=blue,
+  pdftitle={CFCMT: Cross-City Transfer of Counterfactual Signal Phase Costs Under Sparse Connected-Vehicle Observation},
+  pdfauthor={Yifan Zhang, Haoming Li, Liang Zheng, and Qifan Zhang},
+  pdfsubject={IEEE Transactions on Vehicular Technology}
+}
+
+\begin{document}
+
+% ================================================================
+% TITLE AND AUTHOR BLOCK
+% ================================================================
+\title{CFCMT: Cross-City Transfer of Counterfactual Signal Phase Costs Under Sparse Connected-Vehicle Observation}
+
+\author{Yifan~Zhang, Haoming~Li, Liang~Zheng, and Qifan~Zhang%
+\thanks{Manuscript received XX XX, 2026; revised XX XX, 2026; accepted XX XX, 2026. This work was supported in part by the National Natural Science Foundation of China under Grant No. 72371251, in part by the Natural Science Fund for Distinguished Young Scholars of Hunan Province of China under Grant No. 2024JJ2080, and in part by the Key Research and Development Program of Hunan Province of China under Grant No. 2024JK2007. \textit{(Yifan Zhang and Haoming Li contributed equally to this work.) (Corresponding author: Liang Zheng.)}}%
+\thanks{Yifan Zhang and Liang Zheng are with the School of Traffic and Transportation Engineering, Central South University, Changsha 410075, China (e-mail: 204201048@csu.edu.cn; zhengliang@csu.edu.cn).}%
+\thanks{Haoming Li is with the Department of Transportation Engineering, School of Ocean and Civil Engineering, Shanghai Jiao Tong University, Shanghai 200240, China (e-mail: lihaoming@sjtu.edu.cn).}%
+\thanks{Qifan Zhang is with the Faculty of Information Technology, Monash University Malaysia, Subang Jaya 47500, Malaysia (e-mail: zhangqifan0419@gmail.com).}%
+\thanks{Digital Object Identifier XXXXXXXXXXXXXXXXXXXX}}
+
+\markboth{IEEE Transactions on Vehicular Technology}%
+{Zhang \MakeLowercase{\textit{et al.}}: CFCMT: Cross-City Transfer of Counterfactual Signal Phase Costs Under Sparse CV Observation}
+
+\maketitle
+
+% ================================================================
+% ABSTRACT
+% ================================================================
+\begin{abstract}
+Adaptive traffic signal control via connected-vehicle (CV) telemetry degrades severely at low market penetration, where unequipped vehicles obscure intersection queues and induce costly trial-and-error exploration in reinforcement learning (RL). We propose Causal-Factored Cross-City Model Transfer (\method), a counterfactual phase-ranking framework that transfers local phase-cost preferences across cities under sparse 10\% CV observability. Rather than transferring black-box value functions, \method\ constructs matched simulator branches from identical deterministic traffic prefixes without checkpoint state drift, isolating the 60-s one-hop neighborhood cost of each candidate phase. To capture queue-dependent phase competition, we introduce a 78-dimensional endpoint-preserving antisymmetric pairwise ranker with Borda aggregation, proved to guarantee exact ranking recovery while resolving quadratic interaction non-identifiability, and combine multi-city source and few-shot target rankers via cross-validation with a demand-confirmed maximum-red safeguard. Across 1,200 held-out microscopic simulations spanning Los Angeles, Jinan, and Salt Lake City at 10\% CV penetration, six-group \method\ achieves the lowest three-city mean waiting time (156.00~s) and system vehicle-hours (492.8~veh-h) among all 19 non-oracle controllers. It saves 134.0~veh-h over same-budget target-only learning ($p=0.0177$), eliminates spillback-induced all-red gridlock on congested arterials (boosting trip completion by up to $+292\%$ over conservation pressure), outperforms equal-budget privileged truth-reward Double-DQN by 164.1~veh-h, and transfers zero-shot over source-only DRL ($p<0.001$).
+\end{abstract}
+
+\begin{IEEEkeywords}
+Traffic signal control, connected vehicles, sparse observability, cross-city transfer learning, counterfactual ranking, traffic networks.
+\end{IEEEkeywords}
+
+% ================================================================
+% I. INTRODUCTION
+% ================================================================
+\section{Introduction}
+\label{sec:intro}
+
+\IEEEPARstart{M}{odern} urban traffic signal control increasingly leverages trajectory telemetry broadcast by connected vehicles (CVs) through vehicle-to-infrastructure (V2I) communication to observe intersection queues where fixed inductive loops or radar detectors are sparse or absent~\cite{feng2015realtime,tiaprasert2015queue,guo2019urban,zhao2022maximum}. However, under realistic early-deployment market penetration rates (e.g., $p_{\mathrm{CV}}=10\%$), the vast majority of approaching vehicles remain invisible to roadside receivers~\cite{zhang2021partial,mo2022cvlight}. Raw CV counts frequently misclassify heavily queued approaches as empty, causing pressure-based controllers~\cite{varaiya2013maxpressure} to starve unequipped platoons and deep reinforcement learning (DRL) policies to suffer from severe reward variance and slow convergence.
+
+Analytic queue-reconstruction methods mitigate sparse detection by combining shockwave tail tracking with arrival--service conservation laws~\cite{liu2009realtime,comert2009queue,tiaprasert2015queue}. While these estimators substantially improve decentralized pressure heuristics, purely myopic rules still overlook short-horizon platoon progression, turning-movement coupling, and downstream spillback risks across signalized corridors. Cross-city RL transfer methods~\cite{zang2020metalight,jiang2024gesa,jiang2024xlight,sun2024crosslight} seek to amortize multi-city experience, yet transferring full value functions across heterogeneous intersection geometries and demand regimes under noisy 10\% CV sensing remains fragile when target training interaction is tightly constrained.
+
+To address these challenges, this paper introduces \textbf{Causal-Factored Cross-City Model Transfer (\method)}, a counterfactual phase-ranking framework designed for sparse-CV traffic control (Fig.~\ref{fig:framework_overview}), wherein network control is causally factored into one-hop local intervention contrasts and the resulting phase-cost ranking model is transferred across cities. Rather than learning long-horizon value functions from noisy online scalar rewards, \method\ poses a focused local causal question at multi-phase decision epochs: \emph{holding the exact incoming traffic stream and surrounding signal context fixed, how does choosing phase $a_i$ over phase $a_j$ alter the subsequent 60-s one-hop neighborhood delay?} Because candidate branches replay the identical deterministic traffic prefix prior to divergence, the resulting cost contrasts eliminate background demand confounding and yield clean supervision even when 90\% of vehicles are unequipped during online inference.
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=\textwidth]{fig1_framework.pdf}
+\caption{Overview of the \method\ framework under sparse connected-vehicle observation ($p_{\mathrm{CV}}=10\%$). (a) A 1-Hz causal observer reconstructs approach queues, hidden red-phase delay integrals, and one-hop neighbor states solely from equipped CVs. (b) Native-prefix counterfactual branching generates matched 60-s one-hop action-cost contrasts without simulator checkpoint distortion. (c) An endpoint-preserving antisymmetric pairwise ranker transfers multi-city phase preferences and blends them with few-shot target adaptation via cross-validation. (d) Online deployment enforces a demand-confirmed maximum-red filter and shared clearance safety checks at 10-s intervals without online simulation rollouts.}
+\label{fig:framework_overview}
+\end{figure*}
+
+The primary contributions of this paper are threefold:
+\begin{enumerate}
+    \item \textbf{Causal-Factored Sparse-CV Counterfactual Labeling:} We integrate causal 1-Hz CV queue-tail and conservation estimators with exact native-prefix counterfactual branching over a one-hop spatial light cone. Across 411 multi-city source groups and few-shot target groups, exact pre-branch traffic equivalence is verified with zero simulator checkpoint distortion, isolating true short-horizon phase effects under sparse sensing.
+    \item \textbf{Endpoint-Preserving Antisymmetric Pairwise Ranker with Theoretical Guarantees:} We formulate a 78-dimensional endpoint-preserving pairwise representation $[x_g, \phi_g(a_i)-\phi_g(a_j), \tfrac{1}{2}(\phi_g(a_i)+\phi_g(a_j))]$ coupled with Borda aggregation and a two-clause demand-confirmed maximum-red filter. We prove offset/scale invariance, exact Borda ordering recovery, non-identifiability of quadratic interactions under difference-only inputs, a single-step regret bound, and prior-immune anti-starvation safety.
+    \item \textbf{Comprehensive Multi-City Validation Under Extreme Sparsity:} Across 1,200 held-out evaluations in Los Angeles, Jinan, and Salt Lake City at 10\% CV penetration, six-group \method\ achieves the best composite waiting time (156.00~s), vehicle-hours (492.8~veh-h), and near-top completion (86.2\%) among 19 non-oracle controllers. It outperforms same-budget target-only learning ($p=0.0177$), source-only DRL ($p<0.001$), and equal-budget privileged truth-reward Double-DQN ($-164.1$~veh-h), prevents arterial spillback gridlock, and generalizes across 5\%--100\% penetration without retraining.
+\end{enumerate}
+
+The remainder of this paper is organized as follows. Section~\ref{sec:related} reviews related literature. Section~\ref{sec:problem} formulates the partial-CV observation model and counterfactual branching protocol. Section~\ref{sec:method} details the \method\ architecture, algorithm, and theoretical properties. Section~\ref{sec:experiments} presents multi-city closed-loop benchmarks, ablations, penetration sensitivity, spillback mechanism diagnostics, and training-cost comparisons. Section~\ref{sec:discussion} discusses operational boundaries and adaptation sensitivity, and Section~\ref{sec:conclusion} concludes the paper.
+
+% ================================================================
+% II. RELATED WORK
+% ================================================================
+\section{Related Work}
+\label{sec:related}
+
+\subsection{Queue Estimation and Signal Control Under Partial CV Sensing}
+Real-time queue estimation from probe trajectories and signal event logs has been extensively studied through shockwave propagation~\cite{liu2009realtime}, stochastic sample-size error bounds~\cite{comert2009queue,comert2011analytical}, and connected-vehicle trajectory reconstruction~\cite{tiaprasert2015queue,feng2015realtime,zhao2022maximum}. Under sparse penetration, unobserved vehicles introduce severe state aliasing~\cite{guo2019urban}. Recent CV-based signal controllers address this gap via partial-detection reinforcement learning~\cite{zhang2021partial}, contextual stochastic timing~\cite{tan2025contextual}, and asymmetric actor--critic architectures such as CVLight~\cite{mo2022cvlight}, which exposes full traffic states to the training critic while restricting the deployed actor to CV observations. Rather than fitting a value function to noisy single-trajectory returns, \method\ exploits simulator truth offline solely to construct matched pairwise phase-cost contrasts from identical prefixes, enabling sample-efficient cross-city generalization.
+
+\subsection{Pressure Control and Phase-Competition DRL}
+Analytical MaxPressure (MP) control~\cite{varaiya2013maxpressure} guarantees network throughput stability under full queue observability and has been extended to arterial stabilization~\cite{kouvelas2014maximum}, travel-time proxies~\cite{mercader2020max}, cyclical phase structures~\cite{levin2020max}, and delay-based formulations~\cite{liu2022novel}. In learning-based control~\cite{wei2020recent,chu2020multi}, PressLight~\cite{wei2019presslight} embeds pressure rewards into DRL, while FRAP~\cite{zheng2019frap}, MPLight~\cite{chen2020thousandlights}, CoLight~\cite{wei2019colight}, AttendLight~\cite{oroojlooy2020attendlight}, and Advanced-CoLight~\cite{zhang2022expression} exploit phase-competition symmetries and graph attention. To establish rigorous parity in partial-CV evaluations, we evaluate a hierarchy of analytical CV-reconstructed pressure rules alongside sensor-matched Double-DQN~\cite{vanhasselt2016double} phase-competition baselines operating under identical CV inputs and clearance rules.
+
+\subsection{Cross-City Transfer and Causal Generalization}
+Generalizing signal controllers across heterogeneous road topologies and demand levels remains a central challenge~\cite{xu2021hierarchically}. MetaLight~\cite{zang2020metalight} applies gradient-based meta-RL across intersections, GESA~\cite{jiang2024gesa} standardizes state--action representations for scenario-agnostic learning, X-Light~\cite{jiang2024xlight} leverages dual-transformer meta-policies, CrossLight~\cite{sun2024crosslight} pairs offline multi-city pretraining with online target fine-tuning, and PromptGAT~\cite{da2024promptgat} bridges dynamics gaps via prompt-guided transfer. Concurrently, causal representation learning~\cite{bengio2020meta,scholkopf2021causal,feng2022factored} emphasizes isolating invariant local mechanisms that remain stable under distribution shifts. Building on this principle, \method\ restricts its supervision to short-horizon one-hop intervention contrasts conditioned on physics-informed queue reconstructions, yielding a compact mechanism representation transferable across cities.
+
+\subsection{Rollout-Based Policy Supervision and Pairwise Ranking}
+Rollout-based approximate policy iteration~\cite{lagoudakis2003rollout,dimitrakakis2008rollout} evaluates candidate actions via simulated continuations from a base policy to train a generalizing classifier or scorer. Similarly, statistical ranking theory demonstrates that antisymmetric pairwise comparisons and Borda aggregation exhibit strong robustness to calibration shifts and outlier scales~\cite{shah2018simple}. \method\ unifies these paradigms for networked traffic control by evaluating matched one-hop continuations under a conservation-pressure baseline and learning an endpoint-preserving pairwise gradient-boosted ranker~\cite{friedman2001greedy} that preserves both relative phase advantage and ambient congestion level.
+
+% ================================================================
+% III. PROBLEM FORMULATION AND COUNTERFACTUAL LABELING
+% ================================================================
+\section{Problem Formulation and Counterfactual Labeling}
+\label{sec:problem}
+
+\subsection{Causal Partial-CV Observation Model}
+Consider a signalized urban traffic network comprising intersections $\mathcal{I}$. For each intersection $i\in\mathcal{I}$, let $\mathcal{L}_{\mathrm{in}}(i)$ denote its controlled incoming lanes and $\mathcal{L}_{\mathrm{out}}(i)$ their immediate outgoing lanes. Under partial CV penetration $p_{\mathrm{CV}}\in(0,1]$, each vehicle $v$ entering the network under traffic realization $\xi$ is persistently designated as equipped or unequipped throughout its trip via a deterministic pseudo-random hash mapping $h(\xi,v)\in[0,1)$ independent of the simulator's traffic random stream:
+\begin{equation}
+  \mathrm{CV}(v;\xi,p_{\mathrm{CV}}) = \ind\{h(\xi,v) < p_{\mathrm{CV}}\},
+  \label{eq:cv_hash}
+\end{equation}
+where $\ind\{\cdot\}$ denotes the indicator function. During online inference, phase scoring accesses exclusively equipped-vehicle telemetry, controller signal timings, and static road geometry. Independently, the shared physical clearance controller monitors internal junction-lane occupancy to safely extend all-red intervals when clearing vehicles remain inside the intersection box.
+
+At 1-Hz telemetry intervals ($\Delta t_s = 1$~s), the roadside observer records for each tracked lane $\ell$ the equipped vehicle count $n_\ell^{\mathrm{CV}}(t)$, halted CV count $h_\ell^{\mathrm{CV}}(t)$ (speed $<0.1$~m/s), slow CV count $n_{\ell,\mathrm{slow}}^{\mathrm{CV}}(t)$ (speed $<3.0$~m/s), CV spatial occupancy percentage $o_\ell^{\mathrm{CV}}(t)=\min(100,\,100\cdot 5n_\ell^{\mathrm{CV}}(t)/L_\ell)$ assuming a $5$~m effective vehicle length, farthest halted CV distance to the stop line $d_{\max,\ell}^{\mathrm{CV}}(t)$, cumulative halted CV waiting time $W_\ell^{\mathrm{CV}}(t)$, and elapsed red/green durations $(\tau_{\mathrm{red},\ell}(t),\tau_{\mathrm{green},\ell}(t))$. Let $\Delta A_\ell^{\mathrm{CV}}(t)$ count equipped vehicles newly entering lane $\ell$ since the previous step. Each lane maintains two causal exponential moving averages (EMAs) of the penetration-compensated arrival rate with time constants $\tau_w\in\{60,300\}$~s and prior $\hat\lambda_{\ell,\tau_w}(0)=\lambda_0=0.04$~veh/s:
+\begin{equation}
+\begin{split}
+  \hat{\lambda}_{\ell,\tau_w}(t) &= e^{-\Delta t_s/\tau_w}\hat{\lambda}_{\ell,\tau_w}(t-\Delta t_s)\\
+  &\quad + \bigl(1-e^{-\Delta t_s/\tau_w}\bigr)\frac{\Delta A_\ell^{\mathrm{CV}}(t)}{p_{\mathrm{CV}}\Delta t_s}.
+\end{split}
+  \label{eq:ema_arrival}
+\end{equation}
+
+Let $L_\ell$ and $v_{\max,\ell}$ denote lane length and speed limit, $L_{\mathrm{jam}}=7.5$~m the jam spacing, and $s_{\mathrm{sat}}=0.45$~veh/s the nominal saturation discharge rate per lane. To recover unequipped queues at low $p_{\mathrm{CV}}$, the observer maintains a decaying shockwave queue-tail distance $d_\ell^{\mathrm{mem}}(t)$~\cite{liu2009realtime}: during green it decreases by $s_{\mathrm{sat}}L_{\mathrm{jam}}\Delta t_s$ toward zero, updates upward whenever $d_{\max,\ell}^{\mathrm{CV}}(t)>d_\ell^{\mathrm{mem}}(t)$, and resets to zero if a CV discharges freely within 20~m of the stop line during green (speed $>0.45v_{\max,\ell}$ and $\ge 3.0$~m/s with $h_\ell^{\mathrm{CV}}(t)=0$). Combining inverse-penetration counts with this shockwave memory yields
+\begin{equation}
+  \hat q_{\mathrm{sw},\ell}(t) = \max\!\left(
+    \frac{h_\ell^{\mathrm{CV}}(t)}{p_{\mathrm{CV}}},\,
+    \frac{\max\{d_{\max,\ell}^{\mathrm{CV}}(t),\,d_\ell^{\mathrm{mem}}(t)\}}{L_{\mathrm{jam}}}
+  \right).
+  \label{eq:q_sw}
+\end{equation}
+To prevent prolonged underestimation during CV arrival droughts, a causal arrival--service conservation queue integrates $\hat\lambda_{\ell,300}(t)$ against green service ($G_\ell(t)=1$ when $\ell$ holds green or is an uncontrolled outgoing lane, and $0$ otherwise):
+\begin{equation}
+\begin{split}
+  \tilde q_{\mathrm{cons},\ell}(t) &= \max\!\Bigl(0,\,
+     \hat q_{\mathrm{cons},\ell}(t-\Delta t_s)\\
+     &\quad + \hat\lambda_{\ell,300}(t)\Delta t_s
+     - G_\ell(t)s_{\mathrm{sat}}\Delta t_s\Bigr).
+\end{split}
+  \label{eq:q_cons_raw}
+\end{equation}
+Under the same free-flow discharge condition, $\tilde q_{\mathrm{cons},\ell}(t)$ is capped by $n_{\ell,\mathrm{slow}}^{\mathrm{CV}}(t)/p_{\mathrm{CV}}$ to form $\bar q_{\mathrm{cons},\ell}(t)$, and bounded by the current halt-tail observation and physical lane capacity:
+\begin{equation}
+  \hat q_{\mathrm{cons},\ell}(t) =
+  \min\!\left(\frac{L_\ell}{L_{\mathrm{jam}}},\;
+    \max\!\left(\bar q_{\mathrm{cons},\ell}(t),\,
+       \frac{d_{\max,\ell}^{\mathrm{CV}}(t)}{L_{\mathrm{jam}}}\right)\right).
+  \label{eq:q_cons}
+\end{equation}
+
+\subsection{Native-Prefix Counterfactual Branching}
+At each control epoch spaced by $\Delta t=10$~s, the signal controller requests a green phase from the intersection's feasible candidate set $\mathcal{A}_g$ (of cardinality $K_g\ge 2$), subject to minimum green, yellow, and occupancy-checked all-red clearance intervals enforced in the Simulation of Urban MObility (SUMO) environment~\cite{lopez2018microscopic}.
+
+Candidate decision groups $g=(i_g, t_g)$ are sampled on a regular 120-s scan grid between 180~s and 3,420~s whenever $K_g\ge 2$ and estimated local demand exceeds $1.2$ vehicles, stratified across intersections and time epochs. To obtain strictly counterfactual phase comparisons without simulator checkpoint-serialization artifacts, each candidate branch $a\in\mathcal{A}_g$ initiates an independent deterministic simulation from $t=0$ under realization $\xi$ and replays the exact identical prefix up to $t_g$ using a deterministic exploration mixture combining conservation-based (80\%) and shockwave-based (20\%) generalized pressure. All branches within every collected group are verified to match identically in simulation clock, active/pending vehicle counts, and extracted intersection state prior to branching.
+
+From $t_g$, the focal intersection $i_g$ applies candidate phase $a$ for the initial 10-s interval and follows conservation generalized pressure (Cons-GP) for the remaining 50~s of an $H=60$~s evaluation horizon, while all other intersections follow Cons-GP throughout. Let $\mathcal{L}_1(i_g)$ denote the one-hop causal light cone consisting of $\mathcal{L}_{\mathrm{in}}(i_g)$, $\mathcal{L}_{\mathrm{out}}(i_g)$, and the incoming lanes of immediate downstream signalized neighbors. For each 1-s sample $j\in\{1,\dots,H\}$, let $N_{\mathrm{halted},\ell}(j)$ and $N_{\mathrm{moving},\ell}(j)$ denote total halted and moving vehicles on lane $\ell$, $\bar v_\ell(j)$ its mean speed, $D_\ell(j)=N_{\mathrm{moving},\ell}(j)[1-\bar v_\ell(j)/v_{\max,\ell}]_+$ the speed-loss delay proxy (with $[x]_+=\max(0,x)$), and $N_{\mathrm{pending},i_g}(j)$ the vehicles awaiting insertion on focal incoming edges. The offline ground-truth branch cost is
+\begin{equation}
+\begin{split}
+  Y_g(a) &= \frac{1}{H|\mathcal{L}_{\mathrm{in}}(i_g)|}
+   \sum_{j=1}^{H}\Biggl[N_{\mathrm{pending},i_g}(j)\\
+   &\quad +\sum_{\ell\in\mathcal{L}_1(i_g)}
+      \bigl(N_{\mathrm{halted},\ell}(j)+0.25\,D_\ell(j)\bigr)\Biggr].
+\end{split}
+  \label{eq:lightcone_cost}
+\end{equation}
+Let $\rho_g=\max_{a'}Y_g(a')-\min_{a'}Y_g(a')$ denote the raw cost span and $\sigma_g=\max(\rho_g,\sigma_{\min})$ the floored scale with $\sigma_{\min}=0.15$. We define the group-centered normalized cost $z_g(a)$ and single-decision normalized regret $R_g(a)$ as
+\begin{align}
+  z_g(a) &= \frac{Y_g(a)-\frac{1}{K_g}\sum_{a'\in\mathcal{A}_g}Y_g(a')}{\sigma_g},\nonumber\\
+  R_g(a) &= \frac{Y_g(a)-\min_{a'\in\mathcal{A}_g}Y_g(a')}{\sigma_g}.
+  \label{eq:norm_cost}
+\end{align}
+
+% ================================================================
+% IV. METHODOLOGY
+% ================================================================
+\section{Methodology}
+\label{sec:method}
+
+\subsection{Physics-Informed Partial-CV State--Action Representation}
+For each decision group $g$ with feasible phases $\mathcal{A}_g$, the controller extracts a shared intersection state vector $x_g\in\R^{18}$ and per-phase descriptors $\phi_g(a)\in\R^{30}$ strictly from the partial-CV observer. The state vector $x_g$ aggregates per-lane inverse-$p_{\mathrm{CV}}$-scaled CV halted and total counts, mean and peak $\hat q_{\mathrm{sw}}$ and $\hat q_{\mathrm{cons}}$, mean and peak normalized red ages, current green age, 60-s and 300-s arrival rates, peak CV wait, fraction of lanes observing CVs, normalized candidate and lane counts, one-hop upstream and downstream neighbor $\hat q_{\mathrm{cons}}$ means, and $p_{\mathrm{CV}}$.
+
+For each phase $a\in\mathcal{A}_g$, partition $\mathcal{L}_{\mathrm{in}}(i_g)$ into served green lanes $\mathcal{G}(a)$ and competing red lanes $\mathcal{R}(a)=\mathcal{L}_{\mathrm{in}}(i_g)\setminus\mathcal{G}(a)$. To capture unobserved red-queue delay accumulation analytically, we construct a quadratic waiting proxy combining scaled CV wait with expected unequipped delay:
+\begin{equation}
+  \widehat W(a) = \sum_{\ell\in\mathcal{G}(a)}\left[
+    \frac{W_\ell^{\mathrm{CV}}}{p_{\mathrm{CV}}}
+    +\frac{1}{2}(1-p_{\mathrm{CV}})\hat\lambda_{\ell,300}\tau_{\mathrm{red},\ell}^2\right].
+  \label{eq:quad_wait}
+\end{equation}
+Along with normalized $\widehat W(a)$ and relative Cons-GP, Shockwave-GP, and Observed-GP pressure scores (clipped to $[-0.5,1]$), $\phi_g(a)$ encodes served arrival-flow and lane shares, green-lane CV counts, waiting times, speed ratios, shockwave/conservation queue means and maxima, spillback length ratios, projected 10-s dischargeable volume after clearance loss, competing red demand and red-age maxima, downstream occupancy and queue estimates, phase-switching indicator, clearance duration, and continuation green age.
+
+\subsection{Endpoint-Preserving Antisymmetric Pairwise Ranker}
+Regressing phase costs on individual actions ignores direct competition between simultaneous candidates, whereas purely differenced pair features $[x_g, \phi_g(a_i)-\phi_g(a_j)]$ discard the absolute saturation level of the competing approaches---a critical factor when queues approach link storage capacity. For each unordered phase pair $(a_i,a_j)$ ($i<j$), \method\ constructs the 78-dimensional endpoint-preserving vector
+\begin{equation}
+  u_{gij}=\bigl[x_g,\;\phi_g(a_i)-\phi_g(a_j),\;\tfrac{1}{2}\bigl(\phi_g(a_i)+\phi_g(a_j)\bigr)\bigr].
+  \label{eq:pair_vec}
+\end{equation}
+Every pair contributes two symmetric training samples: $(u_{gij}, t_{gij})$ and $(u_{gji}, -t_{gij})$, where $t_{gij}=z_g(a_i)-z_g(a_j)$. Source domains receive equal total weight mass, distributed across groups and unordered pairs within each domain and scaled by contrast importance $\clip(\rho_g/\sigma_{\min},0.25,4.0)$.
+
+Because an eight-phase intersection generates $2\binom{8}{2}=56$ correlated pairwise rows per decision group, we train a regularized histogram gradient-boosted decision tree regressor~\cite{friedman2001greedy,pedregosa2011scikit} (120 trees, learning rate $0.05$, $L_2$ leaf penalty $15$) with group-adaptive tree capacity: maximum leaf counts are capped at $4$ under ultra-few-shot regimes ($N_g\le 12$ groups) and $15$ otherwise, with minimum leaf support scaled proportionally to sample size to prevent overfitting on correlated intra-group pairs. At inference, the learned regressor $f_\psi$ is explicitly antisymmetrized and aggregated via Borda scoring:
+\begin{align}
+  \widehat{\delta}_{gij} &= \tfrac{1}{2}\bigl[f_\psi(u_{gij})-f_\psi(u_{gji})\bigr],\label{eq:antisym}\\
+  P_g(a_i) &= \frac{1}{K_g-1}\sum_{j\ne i}\widehat{\delta}_{gij},\label{eq:borda}
+\end{align}
+where lower $P_g(a_i)$ indicates lower predicted cost, with relative Cons-GP pressure serving as a deterministic tie-breaker.
+
+\subsection{Cross-City Source Transfer and Adaptation Blending}
+To accommodate heterogeneous intersection geometries without retraining the source library per target city, source rankers are grouped by candidate phase scale: a multi-city real-network pool (combining two Hangzhou profiles, Atlanta, Cologne, and Ingolstadt) serves zero-shot deployment ($B=0$) and arterial corridors with fewer than six phases per decision, whereas a multi-phase grid pool (combining the two eight-phase Hangzhou profiles) serves eight-phase target grids when $B>0$.
+
+Given $B$ target adaptation groups $\mathcal{D}_{\mathrm{adapt}}=\mathcal{D}_0\cup\mathcal{D}_1$ partitioned evenly across two adaptation seeds, two-fold cross-fitting produces out-of-fold (OOF) target scores $\widehat T_g^{\mathrm{OOF}}$. Let $\widehat S_g$ denote the routed source ranker scores. We select the source mixture weight $\omega^\star\in\{0.08,0.18,0.25,0.50,0.75,0.90,1.00\}$ by minimizing mean OOF normalized regret of $(1-\omega)\widehat T_g^{\mathrm{OOF}}+\omega\widehat S_g$, breaking near-ties via the smooth Boltzmann expected regret ($\tau_B=0.08$):
+\begin{equation}
+\begin{split}
+  \mathcal{R}_{\tau_B}(V) &= \frac{1}{B}\sum_{g\in\mathcal{D}_{\mathrm{adapt}}}
+  \sum_{a\in\mathcal{A}_g}\\
+  &\quad\times \frac{\exp\bigl(-V_g(a)/\tau_B\bigr)}{\sum_{a'\in\mathcal{A}_g}\exp\bigl(-V_g(a')/\tau_B\bigr)} R_g(a).
+\end{split}
+  \label{eq:boltzmann}
+\end{equation}
+A full target ranker $\widehat T_g^{\mathrm{full}}$ is then fitted on all $B$ groups. As a lightweight variance-control safeguard against score-amplitude inflation between fold-level and full-budget fitting, we bound target scale via a root-mean-square (RMS) cap over all candidate entries on $\mathcal{D}_{\mathrm{adapt}}$:
+\begin{equation}
+  \tau_{\mathrm{cal}}=\min\!\left(1,\;
+       \frac{\RMS(\widehat T^{\mathrm{OOF}})}
+            {\max\bigl(\RMS(\widehat T^{\mathrm{full}}),\,10^{-9}\bigr)}\right),
+  \label{eq:tau_cal}
+\end{equation}
+yielding the deployed phase-cost predictor
+\begin{equation}
+  F_g(a)=(1-\omega^\star)\tau_{\mathrm{cal}}\widehat T_g^{\mathrm{full}}(a)+\omega^\star\widehat S_g(a).
+  \label{eq:calibrated_blend}
+\end{equation}
+
+\subsection{Demand-Confirmed Maximum-Red Priority Filter}
+Under sparse CV observation, na\"ive maximum-red timers risk triggering unnecessary phase switches toward empty approaches due to stale prior arrival rates. We therefore deploy a two-clause demand-confirmed safeguard over lanes $\mathcal{L}_{\mathrm{check}}(g)\subseteq\mathcal{L}_{\mathrm{in}}(i_g)$ that receive green in some but not all candidate phases (defaulting to $\mathcal{L}_{\mathrm{in}}(i_g)$ if empty). Let $\bar g_g$ be the mean number of green lanes in $\mathcal{L}_{\mathrm{check}}(g)$ per phase, $M_g=|\mathcal{L}_{\mathrm{check}}(g)|/\max(1,\bar g_g)$ the phase-multiplexing ratio, and $\hat q_{\max,\ell}=\max(\hat q_{\mathrm{sw},\ell},\hat q_{\mathrm{cons},\ell})$. A lane $\ell\in\mathcal{L}_{\mathrm{check}}(g)$ is flagged as overdue if either clause holds:
+\begin{align}
+  \mathcal{C}_1(\ell) &:~ \tau_{\mathrm{red},\ell}\ge\max(115,\,70M_g-25) \;\wedge\; n_\ell^{\mathrm{CV}}\ge 1,\label{eq:clause1}\\
+  \mathcal{C}_2(\ell) &:~ \tau_{\mathrm{red},\ell}\ge\clip(75M_g,\,140,\,310)\nonumber\\
+  &\quad\wedge\; \hat\lambda_{\ell,300}\ge 0.020 \;\wedge\; \hat q_{\max,\ell}\ge 2.0.\label{eq:clause2}
+\end{align}
+If overdue lanes exist, the filter identifies the most urgent lane $\ell_g^\star=\argmax_{\ell}(\tau_{\mathrm{red},\ell}+5\hat q_{\max,\ell}+20n_\ell^{\mathrm{CV}})$ and restricts action selection to feasible phases serving $\ell_g^\star$ (falling back to $\mathcal{A}_g$ if empty), choosing $a_g^\star=\argmin_{a\in\mathcal{A}_g^{\mathrm{rel}}} F_g(a)$. Algorithm~\ref{alg:cfcmt} summarizes the complete pipeline.
+
+\begin{algorithm}[!t]
+\caption{\method: Cross-City Counterfactual Phase Transfer}
+\label{alg:cfcmt}
+\KwIn{Source bank $\mathcal{D}_{\mathrm{src}}$, optional target adaptation budget $B\ge 0$, penetration $p_{\mathrm{CV}}$}
+\tcp{Stage 1: Offline Source and Target Fitting}
+Fit source pairwise rankers $\widehat{S}$ by \eqref{eq:pair_vec}--\eqref{eq:borda} on $\mathcal{D}_{\mathrm{src}}$\;
+\eIf{$B=0$}{
+  Set $\omega^\star \leftarrow 1$, select multi-city pool $\widehat{S}_g$\;
+}{
+  Collect $B$ native-prefix target groups $\mathcal{D}_{\mathrm{adapt}}=\mathcal{D}_0\cup\mathcal{D}_1$ via \eqref{eq:lightcone_cost}\;
+  Select structural pool $\widehat{S}_g$ by minimum candidate phase count\;
+  Compute two-fold OOF target scores $\widehat{T}^{\mathrm{OOF}}$; choose $\omega^\star$ via OOF normalized regret and \eqref{eq:boltzmann}\;
+  Fit $\widehat{T}^{\mathrm{full}}$ on $\mathcal{D}_{\mathrm{adapt}}$ and compute $\tau_{\mathrm{cal}}$ via \eqref{eq:tau_cal}\;
+}
+Freeze deployed predictor $F_g(a)$ in \eqref{eq:calibrated_blend}\;
+\tcp{Stage 2: Online Closed-Loop Control ($\Delta t=10$\,s)}
+\For{each simulation second $t$}{
+  Update 1-Hz CV observer states $\hat{\lambda}_{\ell,\tau_w}, \hat{q}_{\mathrm{sw},\ell}, \hat{q}_{\mathrm{cons},\ell}$ via \eqref{eq:ema_arrival}--\eqref{eq:q_cons}\;
+  \If{$t \bmod \Delta t = 0$}{
+    \For{each intersection $i \in \mathcal{I}$}{
+      Extract $x_g,\phi_g(a)$ from CV observer; filter $\mathcal{A}_g^{\mathrm{rel}} \subseteq \mathcal{A}_g$ via \eqref{eq:clause1}--\eqref{eq:clause2}\;
+      Select $a_g^\star = \argmin_{a\in\mathcal{A}_g^{\mathrm{rel}}} F_g(a)$ and dispatch to safe clearance executor\;
+    }
+  }
+}
+\end{algorithm}
+
+\subsection{Theoretical Properties}
+Proofs of Propositions~\ref{prop:offset}--\ref{prop:maxred} are provided in Appendix~\ref{app:proofs}.
+
+\begin{proposition}[Common-Offset and Scale Invariance]
+\label{prop:offset}
+The normalized costs $z_g(a)$ and pairwise targets $t_{gij}$ are invariant to adding any group-specific constant to every $Y_g(a)$, and invariant to positive rescaling provided both the original and rescaled cost spans are at least $\sigma_{\min}$.
+\end{proposition}
+
+\begin{proposition}[Borda Recovery and Endpoint Expressivity]
+\label{prop:expressivity}
+Equations~\eqref{eq:antisym}--\eqref{eq:borda} guarantee $\widehat\delta_{gij}=-\widehat\delta_{gji}$ and $\sum_{a\in\mathcal{A}_g}P_g(a)=0$. If $\widehat\delta_{gij}=z_g(a_i)-z_g(a_j)$ for all $i\ne j$, then $P_g(a_i)=\frac{K_g}{K_g-1}z_g(a_i)$, recovering the exact cost ordering. Conversely, there exist centered quadratic interaction costs $z_g(a)=Q_g(a)-K_g^{-1}\sum_{a'}Q_g(a')$, with $Q_g(a)=\phi_g(a)^\top Q\phi_g(a)$ and $Q\succ 0$, that cannot be determined from $[x_g,\phi_g(a_i)-\phi_g(a_j)]$ alone, whereas the endpoint-preserving input $u_{gij}$ determines them uniquely.
+\end{proposition}
+
+\begin{proposition}[Scale Preservation and Single-Decision Regret]
+\label{prop:regret}
+Whenever $\RMS(\widehat T^{\mathrm{full}})\ge\max(\RMS(\widehat T^{\mathrm{OOF}}),10^{-9})$, \eqref{eq:tau_cal} equates the adapted target score RMS to its OOF RMS on $\mathcal{D}_{\mathrm{adapt}}$. Let $\widehat a_g=\argmin_{a\in\mathcal{A}_g}F_g(a)$ prior to maximum-red filtering and $\tilde z_g=\frac{K_g}{K_g-1}z_g$. The single-step normalized regret satisfies
+\begin{equation}
+\begin{split}
+  R_g(\widehat a_g) &\le \frac{2(K_g-1)}{K_g}\Bigl[(1-\omega^\star)\|\tau_{\mathrm{cal}}\widehat T_g^{\mathrm{full}}-\tilde z_g\|_\infty\\
+  &\quad +\omega^\star\|\widehat S_g-\tilde z_g\|_\infty\Bigr].
+\end{split}
+  \label{eq:regret_bound}
+\end{equation}
+\end{proposition}
+
+\begin{proposition}[Prior-Immunity on Unobserved Lanes]
+\label{prop:maxred}
+On any checked lane with zero CV presence and zero observed CV arrivals since initialization, and at any epoch with multiplexing ratio $M_g\ge 2.8$, the initial arrival prior $\lambda_0=0.04$~veh/s alone cannot trigger either clause~\eqref{eq:clause1} or~\eqref{eq:clause2}.
+\end{proposition}
+
+% ================================================================
+% V. EXPERIMENTAL EVALUATION
+% ================================================================
+\section{Experimental Evaluation}
+\label{sec:experiments}
+
+\subsection{Experimental Setup and Baselines}
+All microscopic traffic simulations are conducted in SUMO~1.22.0~\cite{lopez2018microscopic} over a 3,600-s evaluation horizon with $\Delta t=10$-s control intervals. Road networks and demand profiles are adapted from standard public benchmarks---RESCO, LibSignal, and CityFlow~\cite{ault2021reinforcement,mei2024libsignal,zhang2019cityflow}---augmented with two real-world weekday evening peak corridors (17:00--18:00, calibrated from 65 Q1~2023 detector weekdays) in Salt Lake City, UT (Table~\ref{tab:setup}). All adaptive controllers operate on identical intersection geometries and share the same physical clearance controller, which enforces minimum green, yellow, and internal-box occupancy-checked all-red intervals.
+
+\begin{table}[!t]
+\centering
+\caption{Simulation Protocol, Data Partition, and Multi-City Benchmark}
+\label{tab:setup}
+\footnotesize
+\begin{tabular}{@{}lp{0.56\columnwidth}@{}}
+\toprule
+Specification & Configuration\\
+\midrule
+Simulator & SUMO 1.22.0, 3,600-s horizon, $\Delta t=10$~s\\
+Default sensing & $p_{\mathrm{CV}}=10\%$ (sensitivity sweep: $5\%,10\%,20\%,50\%,100\%$)\\
+Counterfactual labels & Exact shared-prefix replay, $H=60$~s one-hop light cone\\
+Source bank & 411 groups (2,516 branches), 6 domains, 2 source seeds\\
+Target adaptation & $B\in\{0,6,36\}$ groups on 2 disjoint adaptation seeds\\
+Target cities & 1) Los Angeles $1\times 4$ Arterial (4 signals, $K_g\in\{2,4\}$)\\
+ & 2) Jinan $3\times 4$ Grid (12 signals, $K_g=8$, 3 demand levels)\\
+ & 3) Salt Lake City Dual Corridors (4 signals, $K_g=8$, unseen)\\
+Held-out evaluation & 10 unseen test seeds per city; 1,200 main-panel runs\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The source library comprises 411 counterfactual groups (2,516 action branches) collected across six distinct domains: Hangzhou $4\times 4$ grid (48 groups), Hangzhou heterogeneous peak demand (76), Atlanta $1\times 5$ arterial (48), Cologne networks (95), Ingolstadt network (48), and synthetic RESCO grids/arterials (96). Target adaptation uses strictly $B\in\{0,6,36\}$ decision groups split evenly across two adaptation seeds, while held-out evaluation uses 10 completely unseen traffic seeds per city (with zero source overlap for Salt Lake City). Across 20 controllers, 6 target scenarios, and 10 held-out seeds, the primary 10\% CV benchmark comprises 1,200 one-hour runs.
+
+We compare \method\ ($B=0,6,36$) against four controller categories:
+\begin{enumerate}
+    \item \textit{Reference benchmarks:} \textbf{Oracle-GP (Full Obs.)} applies generalized pressure under 100\% ground-truth lane observability; \textbf{Fixed-Time} executes the native static signal timing plan.
+    \item \textit{Analytical partial-CV pressure rules:} \textbf{Observed-MP}, \textbf{Observed-PP} (PhasePressure), and \textbf{Observed-GP} evaluate pressure using raw 10\% CV observations; \textbf{Shockwave-GP} and \textbf{Cons-GP} apply the queue reconstructions in \eqref{eq:q_sw} and \eqref{eq:q_cons}; \textbf{MaxRed-Cons-GP} adds the maximum-red rule \eqref{eq:clause1}--\eqref{eq:clause2}.
+    \item \textit{Sensor-matched DRL baselines:} Decentralized phase-competition Double-DQN~\cite{vanhasselt2016double,zheng2019frap,chen2020thousandlights} operating on the identical CV state--action features via a 78-dimensional phase-competition Q-network, 10-s decision step, feasible-phase action masking, and demand-confirmed maximum-red safeguard. We evaluate from-scratch training for 2 and 16 episodes (\textbf{MPLight-CV ep2/ep16}), zero-shot deployment of a 10-episode multi-city pretrained policy (\textbf{Trans-MPLight-CV Zero-Shot}), and 2-episode target fine-tuning (\textbf{Trans-MPLight-CV ep2}).
+    \item \textit{Architecture-matched counterfactual controls:} \textbf{Zero-Shot \method\ ($B=0$)} deploys the 315-group multi-city source ranker (6 scenarios, 1,892 branches); \textbf{Target-Only ($B=6,36$)} trains solely on target groups; \textbf{Source-Placebo ($B=6,36$)} applies a fixed within-group permutation to source labels while preserving blend weights; \textbf{Pool-All ($B=36$)} blends against the unrouted full source bank.
+\end{enumerate}
+
+\subsection{Metrics and Multiplicity-Controlled Statistical Inference}
+We report four closed-loop operational metrics: (i) \textbf{mean waiting time} (s) over all inserted vehicles through 3,600~s, (ii) \textbf{system vehicle-hours} (veh-h) integrating active and pending vehicles over 60--3,600~s, (iii) \textbf{trip completion rate} (\%), and (iv) \textbf{collision incidents} (with automatic vehicle teleporting disabled throughout). Controller comparisons pair every scenario--seed run, average scenarios within each city, and assign equal weight to all three cities. Statistical significance is assessed using exact two-sided block sign-flip tests ($2^{20}$ permutations across the 10 shared Los Angeles--Jinan seed blocks and 10 independent Salt Lake City seed blocks) with Holm step-down correction~\cite{holm1979simple} across all 12 comparisons in the $B=6$ panel (and across the two time outcomes for the zero-shot comparison). Pointwise 95\% confidence intervals (CIs) use 10,000 block-bootstrap resamples.
+
+\begin{table*}[!t]
+\centering
+\caption{Held-Out Closed-Loop Performance Across Three Target Cities at $p_{\mathrm{CV}}=10\%$ (1,200 Runs)}
+\label{tab:main_results}
+\footnotesize
+\setlength{\tabcolsep}{4.6pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}llrrrrrrr@{}}
+\toprule
+ & & \multicolumn{3}{c}{City-wise mean waiting time (s) $\downarrow$} & \multicolumn{3}{c}{Three-city equal-weight composite} & Safety\\
+\cmidrule(lr){3-5}\cmidrule(lr){6-8}\cmidrule(lr){9-9}
+Category & Controller & Los Angeles & Jinan (3 reg.) & Salt Lake (2 cor.) & Waiting (s) $\downarrow$ & Veh-hours $\downarrow$ & Compl. (\%) $\uparrow$ & Collisions\\
+\midrule
+Reference & Oracle-GP (Full Obs.) & 199.55 & 90.65 & 29.12 & 106.44 & 424.6 & 91.9 & 3\\
+ & Fixed-Time Program & 583.88 & 166.32 & 110.67 & 286.96 & 694.2 & 72.0 & 165\\
+\midrule
+Analytical & Observed-PP ($10\%$ CV) & 1902.28 & 206.04 & 68.60 & 725.64 & 770.9 & 63.3 & 0\\
+Partial-CV & Observed-GP ($10\%$ CV) & 1693.79 & 167.10 & 50.01 & 636.96 & 725.3 & 65.7 & 0\\
+($p_{\mathrm{CV}}=10\%$) & Observed-MP ($10\%$ CV) & 1403.96 & 165.81 & 67.66 & 545.81 & 699.8 & 67.8 & 3\\
+ & Shockwave-GP & 1703.66 & 166.05 & 49.30 & 639.67 & 724.8 & 65.6 & 0\\
+ & Cons-GP & 493.33 & 140.71 & 26.13 & 220.06 & 528.6 & 83.0 & 0\\
+ & MaxRed-Cons-GP & 469.52 & 140.14 & 26.13 & 211.93 & 524.7 & 83.3 & 1\\
+\midrule
+Sensor-Matched & MPLight-CV (ep2) & 1316.35 & 207.96 & 134.63 & 552.98 & 778.7 & 65.5 & 1\\
+DRL ($10\%$ CV) & MPLight-CV (ep16) & 445.29 & 135.06 & 29.90 & 203.41 & 531.8 & 82.7 & 2\\
+ & Trans-MPLight-CV (ep2) & 567.47 & 150.51 & \textbf{26.04} & 248.01 & 560.6 & 78.7 & 1\\
+ & Trans-MPLight-CV (Zero-Shot) & 550.59 & 131.07 & 85.72 & 255.80 & 577.4 & 78.0 & 2\\
+\midrule
+Architecture- & Zero-Shot \method\ ($B=0$) & \textbf{293.68} & 151.03 & 32.06 & 158.92 & 494.7 & \textbf{86.3} & 4\\
+Matched & Target-Only ($B=6$) & 1014.80 & 130.62 & 32.81 & 392.74 & 626.9 & 71.2 & 1\\
+Counterfactual & Source-Placebo ($B=6$) & 1216.07 & 131.18 & 642.27 & 663.17 & 1058.0 & 50.8 & 0\\
+Arms & \textbf{\method\ ($B=6$, Proposed)} & \textbf{293.68} & 130.17 & 44.16 & \textbf{156.00} & \textbf{492.8} & 86.2 & 4\\
+($p_{\mathrm{CV}}=10\%$) & Target-Only ($B=36$) & 509.05 & \textbf{117.63} & 76.11 & 234.26 & 557.9 & 78.0 & 0\\
+ & Source-Placebo ($B=36$) & 725.24 & 119.52 & 92.88 & 312.55 & 633.4 & 73.9 & 4\\
+ & Pool-All ($B=36$) & 454.40 & 119.90 & 36.27 & 203.52 & 512.0 & 82.1 & 5\\
+ & \textbf{\method\ ($B=36$, Proposed)} & 435.45 & 121.03 & 65.92 & 207.47 & 520.6 & 82.5 & 2\\
+\bottomrule
+\end{tabular}%
+}
+\vspace{3pt}
+\begin{minipage}{\textwidth}\footnotesize
+Note: Each controller summarizes 60 held-out 1-h runs (10 in Los Angeles, 30 across 3 Jinan demand regimes, and 20 across 2 Salt Lake City corridors). Bold denotes the best non-oracle time and completion values. Automatic teleporting is disabled throughout (zero teleports occurred across all 1,200 runs); collisions are summed across all 60 runs.
+\end{minipage}
+\end{table*}
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.95\textwidth]{fig2_benchmark_distributions.pdf}
+\caption{Closed-loop mean waiting time distributions across 10 held-out seeds per city in (a) Los Angeles, (b) Jinan (three demand regimes averaged per seed), and (c) Salt Lake City (two corridors averaged per seed) at $p_{\mathrm{CV}}=10\%$. Bars indicate city means, vertical ticks mark seed medians, and dots show individual seed runs.}
+\label{fig:benchmark_distributions}
+\end{figure*}
+
+\subsection{Main Cross-City Closed-Loop Results at 10\% CV}
+Table~\ref{tab:main_results} and Fig.~\ref{fig:benchmark_distributions} summarize the 1,200 held-out evaluations at $p_{\mathrm{CV}}=10\%$:
+
+\textit{1) Leading composite performance across all 19 non-oracle controllers:} Among all partial-CV methods, \textbf{\method\ ($B=6$)} achieves the lowest three-city mean waiting time (\textbf{156.00~s}) and lowest system vehicle-hours (\textbf{492.8~veh-h}), alongside an \textbf{86.2\%} completion rate (closely matched by Zero-Shot \method\ at \textbf{86.3\%} completion, 158.92~s waiting, and 494.7~veh-h). By contrast, raw CV pressure heuristics (Observed-PP/GP/MP) suffer catastrophic degradation on the Los Angeles arterial (1,404--1,902~s waiting), while \method\ ($B=6$) reduces collisions by 97.6\% relative to Fixed-Time (4 vs.\ 165 incidents across 60 runs). In Salt Lake City, analytical Cons-GP (26.13~s) slightly outperforms full-observation Oracle-GP (29.12~s) because its 300-s arrival-rate EMA smooths short-term demand fluctuations, whereas Oracle-GP reacts to instantaneous lane counts.
+
+\textit{2) Significant causal gain from transferred source counterfactuals:} Under identical model architecture, observation layer, and target budget ($B=6$), \method\ reduces system vehicle-hours by \textbf{134.0~veh-h} relative to Target-Only ($B=6$) (Holm $p=0.0177$, Table~\ref{tab:paired_tests}) and by \textbf{565.1~veh-h} relative to Source-Placebo ($B=6$) ($p<0.001$). Notably, six-group \method\ also significantly outperforms Target-Only ($B=36$) by \textbf{65.1~veh-h} ($p<0.001$) despite using six times fewer target labels. On Los Angeles, source transfer prevents severe under-fitting, reducing waiting time from 1,014.80~s (Target-Only $B=6$) to 293.68~s ($-71.1\%$).
+
+\textit{3) Strong margins over analytical pressure and sensor-matched DRL:} Relative to Cons-GP and MaxRed-Cons-GP, \method\ ($B=6$) lowers three-city mean waiting by 64.1~s ($-29.1\%$) and 55.9~s and saves 35.7 and 31.9~veh-h, outperforming Cons-GP on 8/10 seeds in Los Angeles and 10/10 seeds in Jinan, while analytical pressure already operates near uncongested free-flow on Salt Lake City (making the three-city Holm test conservative despite consistent gains under congestion). Against DRL baselines, \method\ ($B=6$) significantly outperforms Trans-MPLight-CV (ep2) by 92.0~s ($p=0.0311$) and 67.8~veh-h ($p=0.0408$), and lowers waiting by 47.4~s relative to 16-episode MPLight-CV (ep16). Under strict zero-shot transfer ($B=0$), frozen \method\ significantly outperforms frozen Trans-MPLight-CV (Zero-Shot) by \textbf{96.87~s} ($p=0.0012$) and \textbf{82.67~veh-h} ($p<0.001$), winning 9/10 seeds in both Los Angeles and Salt Lake City (offline simulation costs and equal-budget RL comparisons are detailed in Section~\ref{sec:training_cost}).
+
+\begin{table*}[!t]
+\centering
+\caption{Three-City Paired Statistical Comparisons for \method\ ($B=6$) on Held-Out Seeds}
+\label{tab:paired_tests}
+\footnotesize
+\setlength{\tabcolsep}{3.8pt}
+\begin{threeparttable}
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+ & \multicolumn{3}{c}{$\Delta$ Waiting time (s)} & \multicolumn{3}{c}{$\Delta$ System veh-hours}\\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}
+Baseline & Mean & 95\% CI & Holm $p$ & Mean & 95\% CI & Holm $p$\\
+\midrule
+Cons-GP & $-64.1$ & $[-152.3,\,3.5]$ & $0.4850$ & $-35.7$ & $[-73.0,\,-5.3]$ & $0.3457$ \\
+MaxRed-Cons-GP & $-55.9$ & $[-135.2,\,4.5]$ & $0.4850$ & $-31.9$ & $[-67.4,\,-3.4]$ & $0.3457$ \\
+Fixed-Time & $-131.0$ & $[-190.4,\,-79.3]$ & $0.0068$ & $-201.4$ & $[-256.7,\,-156.2]$ & $<0.001$ \\
+Observed-MP & $-389.8$ & $[-513.4,\,-274.1]$ & $<0.001$ & $-207.0$ & $[-243.5,\,-170.2]$ & $<0.001$ \\
+MPLight-CV (ep2) & $-397.0$ & $[-469.1,\,-325.5]$ & $<0.001$ & $-285.8$ & $[-301.1,\,-271.2]$ & $<0.001$ \\
+MPLight-CV (ep16) & $-47.4$ & $[-90.5,\,-12.0]$ & $0.1644$ & $-39.0$ & $[-69.3,\,-13.0]$ & $0.2104$ \\
+Trans-MPLight-CV (ep2) & $-92.0$ & $[-158.4,\,-42.9]$ & $0.0311$ & $-67.8$ & $[-102.5,\,-42.5]$ & $0.0408$ \\
+Target-Only ($B=6$) & $-236.7$ & $[-298.6,\,-167.0]$ & $0.0117$ & $-134.0$ & $[-163.7,\,-98.1]$ & $0.0177$ \\
+Source-Placebo ($B=6$) & $-507.2$ & $[-622.8,\,-398.2]$ & $<0.001$ & $-565.1$ & $[-593.9,\,-538.1]$ & $<0.001$ \\
+Target-Only ($B=36$) & $-78.3$ & $[-97.5,\,-59.2]$ & $<0.001$ & $-65.1$ & $[-79.7,\,-50.2]$ & $<0.001$ \\
+Source-Placebo ($B=36$) & $-156.5$ & $[-235.9,\,-105.3]$ & $<0.001$ & $-140.5$ & $[-171.0,\,-115.3]$ & $<0.001$ \\
+Pool-All ($B=36$) & $-47.5$ & $[-105.6,\,6.3]$ & $0.1786$ & $-19.2$ & $[-49.8,\,4.4]$ & $0.3457$ \\
+\bottomrule
+\end{tabular}
+\begin{tablenotes}[flushleft]\footnotesize
+\item Differences are \method\ ($B=6$) minus baseline (negative values favor \method). CIs are pointwise 95\% block-bootstrap intervals; Holm $p$-values are exact two-sided block sign-flip tests adjusted across the 12 comparisons per metric.
+\end{tablenotes}
+\end{threeparttable}
+\end{table*}
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.96\textwidth]{fig3_ablation_mechanisms.pdf}
+\caption{Component ablations and paired savings. (a) Three-city mean waiting time across architectural, representation, and source-routing ablations at $B=6$. (b) Paired system vehicle-hour differences for \method\ ($B=6$) against operational baselines with pointwise 95\% bootstrap CIs and Holm-adjusted significance indicators.}
+\label{fig:ablation_mechanisms}
+\end{figure*}
+
+\subsection{Component Ablation and Representation Analysis}
+To isolate the contribution of each architectural design choice while holding target labels, CV sensing, maximum-red filtering, and test seeds fixed, Table~\ref{tab:mechanism_ablation} and Fig.~\ref{fig:ablation_mechanisms} evaluate seven controlled variants at $B=6$.
+
+\begin{table}[!t]
+\centering
+\caption{Component and Representation Ablations at $B=6$}
+\label{tab:mechanism_ablation}
+\footnotesize
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+ & \multicolumn{4}{c}{Mean waiting time (s) $\downarrow$} & Three-city\\
+\cmidrule(lr){2-5}
+Variant & Los Angeles & Jinan & Salt Lake & Three-city & Veh-h $\downarrow$\\
+\midrule
+\textbf{\method\ ($B=6$, Proposed)} & \textbf{293.68} & 130.17 & 44.16 & \textbf{156.00} & \textbf{492.8}\\
+Zero-Shot \method\ ($B=0$) & \textbf{293.68} & 151.03 & \textbf{32.06} & 158.92 & 494.7\\
+Routed source only & \textbf{293.68} & 160.18 & 44.16 & 166.00 & 506.4\\
+Unconstrained blend (routed) & \textbf{293.68} & 130.62 & 44.16 & 156.15 & 493.3\\
+Unconstrained blend (unrouted) & 432.00 & 158.13 & 32.57 & 207.57 & 529.4\\
+Without RMS scaling ($\tau_{\mathrm{cal}}=1$) & \textbf{293.68} & 129.24 & 44.16 & 155.69 & 492.6\\
+Pairwise difference only & 394.11 & \textbf{126.48} & 35.89 & 185.49 & 506.5\\
+Pointwise cost reg.\ (matched) & 534.61 & 151.61 & 56.83 & 247.68 & 569.1\\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+The ablation results confirm two decisive architectural drivers alongside Proposition~\ref{prop:expressivity}:
+\begin{itemize}
+    \item \textbf{Endpoint-preserving pairwise structure is essential:} Removing the midpoint term $\tfrac{1}{2}(\phi_i+\phi_j)$ (``Pairwise difference only'') increases three-city waiting from 156.00~s to 185.49~s ($+29.5$~s, driven by $+100.4$~s in Los Angeles). Replacing pairwise ranking with a capacity-matched pointwise cost regressor degrades performance across all three cities to 247.68~s ($+91.7$~s) and 569.1~veh-h ($+76.3$~veh-h).
+    \item \textbf{Geometry-aware source routing enhances transfer:} Blending against the full unrouted source bank under unconstrained weights worsens composite waiting to 207.57~s ($+51.6$~s), confirming that phase-scale grouping improves transfer quality in Los Angeles and Jinan. In Salt Lake City, the broader multi-city pool ($B=0$) attains 32.06~s versus 44.16~s for the eight-phase Hangzhou pool, pointing to data-driven pool selection as a natural extension.
+\end{itemize}
+By comparison, relaxing the source-weight floor ($\omega=0$ allowed on routed pools) or disabling $\tau_{\mathrm{cal}}$ alters composite waiting by less than 0.4~s (with OOF validation selecting $\omega^\star=1.00$ in Los Angeles/Salt Lake City and $\omega^\star=0.08$, $\tau_{\mathrm{cal}}=0.792$ in Jinan), confirming that the primary performance gains arise from the endpoint-preserving pairwise representation and cross-city counterfactual source prior.
+
+\subsection{Penetration-Rate Generalization Without Retraining}
+To evaluate robustness under shifted sensing regimes without refitting, Table~\ref{tab:penetration} and Fig.~\ref{fig:penetration_curve} sweep $p_{\mathrm{CV}}\in\{5\%,10\%,20\%,50\%,100\%\}$ across Los Angeles and the Jinan primary demand regime using the frozen $p_{\mathrm{CV}}=10\%$ models. In the target sparse-CV regime ($p_{\mathrm{CV}}\in[5\%,20\%]$), \method\ consistently outperforms raw CV pressure rules and same-budget Target-Only learning by wide margins. In Los Angeles, \method\ ($B=0,6$) cuts waiting time by 79\%--83\% relative to Observed-MP and Shockwave-GP at 10\% CV, remains lowest at 20\% (238.5~s), and stays competitive at 50\% ($B=36$ leads at 212.3~s). On Jinan, \method\ ($B=36$) achieves the lowest waiting across 5\%, 10\%, and 20\% penetration (147.3~s, 126.2~s, and 111.1~s). As $p_{\mathrm{CV}}$ approaches 50\%--100\%, full-lane queue observability is restored and analytical pressure rules (Shockwave-GP and Observed-MP) naturally recover asymptotic optimality (194.4~s in Los Angeles and 94.8~s in Jinan at 100\% CV), while frozen \method\ remains stable without retraining.
+
+\begin{table}[!t]
+\centering
+\caption{Mean Waiting Time (s) Across Five CV Penetration Rates Without Retraining (10 Held-Out Seeds)}
+\label{tab:penetration}
+\footnotesize
+\setlength{\tabcolsep}{2.2pt}
+\begin{tabular*}{\columnwidth}{@{\extracolsep{\fill}}lrrrrr@{}}
+\toprule
+Controller & $5\%$ & $10\%$ & $20\%$ & $50\%$ & $100\%$\\
+\midrule
+\multicolumn{6}{@{}l}{\textit{Los Angeles $1\times 4$ Arterial}}\\
+Observed-MP & 2309.0 & 1404.0 & 880.2 & 214.8 & 197.1\\
+Shockwave-GP & 2338.2 & 1703.7 & 708.4 & 369.3 & \textbf{194.4}\\
+Cons-GP & 478.0 & 493.3 & 362.9 & 248.6 & 244.1\\
+MaxRed-Cons-GP & \textbf{447.0} & 469.5 & 333.0 & 254.9 & 317.7\\
+Target-Only ($B=6$) & 1479.2 & 1014.8 & 609.5 & 369.7 & 372.2\\
+Zero-Shot \method\ ($B=0$) & 664.1 & \textbf{293.7} & \textbf{238.5} & 214.4 & 197.2\\
+\method\ ($B=6$) & 664.1 & \textbf{293.7} & \textbf{238.5} & 214.4 & 197.2\\
+\method\ ($B=36$) & 631.1 & 435.5 & 258.3 & \textbf{212.3} & 214.7\\
+\midrule
+\multicolumn{6}{@{}l}{\textit{Jinan $3\times 4$ Grid (Primary Demand Regime)}}\\
+Observed-MP & 212.3 & 164.0 & 132.9 & 105.2 & 96.9\\
+Shockwave-GP & 212.6 & 164.3 & 132.3 & \textbf{103.2} & \textbf{94.8}\\
+Cons-GP & 174.1 & 141.0 & 117.7 & 103.8 & 101.0\\
+MaxRed-Cons-GP & 173.6 & 139.8 & 116.6 & 104.0 & 104.3\\
+Target-Only ($B=6$) & 152.2 & 131.3 & 124.0 & 119.8 & 122.9\\
+Zero-Shot \method\ ($B=0$) & 197.0 & 151.0 & 122.1 & 106.0 & 103.1\\
+\method\ ($B=6$) & 153.2 & 129.4 & 119.8 & 116.7 & 118.6\\
+\method\ ($B=36$) & \textbf{147.3} & \textbf{126.2} & \textbf{111.1} & 105.6 & 104.6\\
+\bottomrule
+\end{tabular*}
+\vspace{3pt}
+\begin{minipage}{\columnwidth}\scriptsize
+Note: Jinan sweeps evaluate the primary demand regime (whereas Table~\ref{tab:main_results} averages all three demand regimes). In Los Angeles, \method\ ($B=6$) coincides with Zero-Shot \method\ ($B=0$) because cross-validation selects $\omega^\star=1.00$.
+\end{minipage}
+\end{table}
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.95\textwidth]{fig4_penetration_curve.pdf}
+\caption{Zero-retraining CV penetration sensitivity from $p_{\mathrm{CV}}=5\%$ to $100\%$ in (a) Los Angeles and (b) Jinan (primary demand regime). All learned controllers remain frozen from $p_{\mathrm{CV}}=10\%$ training; \method\ ($B=6$) coincides with $B=0$ in Los Angeles ($\omega^\star=1.00$). Shaded bands highlight the target sparse-CV operating regime ($p_{\mathrm{CV}}\le 20\%$).}
+\label{fig:penetration_curve}
+\end{figure*}
+
+\subsection{Mechanism Analysis: Spillback Gridlock Avoidance}
+To examine the physical mechanism behind \method's substantial reduction in Los Angeles waiting times, Fig.~\ref{fig:case_diagnostics} traces the busiest corridor bottleneck under two severe-congestion seeds and one nominal traffic seed. Under Cons-GP, myopic phase switching during peak buildup triggers downstream spillback into the internal intersection box around $t=18$--$25$~min; consequently, the shared safety clearance executor continuously extends all-red intervals while awaiting internal lane clearance (causing 242 and 279 all-red epochs out of 360 in Congestion Cases I and II, respectively, even when Cons-GP keeps requesting entry green). This spillback lock stalls entry throughput at 521 and 392 completed trips. By accounting for one-hop light-cone delay and downstream occupancy during ranking, \method\ ($B=6$) avoids premature cross-street switching, maintains uninterrupted arterial discharge (0/360 all-red lock epochs), and boosts completed trips by \textbf{+179\%} (1,454 vs.\ 521) and \textbf{+292\%} (1,536 vs.\ 392), saving 804~s and 1,089~s of mean waiting time while also improving nominal throughput by +8\% (1,829 vs.\ 1,691 trips).
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.96\textwidth]{fig5_case_diagnostics.pdf}
+\caption{Bottleneck dynamics on the Los Angeles arterial across two peak congestion seeds and one nominal seed. Top: vehicles pending insertion at the critical bottleneck entry. Middle: network-wide cumulative completed trips. Bottom: trailing 5-min share of epochs receiving sampled green (dashed lines denote requested green blocked by internal clearance). \method\ ($B=6$) prevents spillback-induced all-red lockouts and increases completed trips by up to $+292\%$.}
+\label{fig:case_diagnostics}
+\end{figure*}
+
+We further audited visited-state counterfactual consistency across 12 representative decisions sampled from held-out \method\ ($B=6$) trajectories across all three cities under 60-s and 120-s horizons and both Cons-GP and \method\ continuations. Top-action agreement with the 60-s Cons-GP label reaches 9/12 under \method\ continuation at 60~s and 8/12 under Cons-GP at 120~s, with comparable normalized decision regret (0.217--0.235 at 60~s; 0.353--0.355 at 120~s). Along 1,870 multi-action scan epochs, the maximum-red filter overrides only 4 decisions (0.21\%), confirming that performance gains stem primarily from the learned pairwise phase ranking rather than aggressive rule overrides.
+
+\subsection{Label Acquisition Cost and Privileged-Reward RL Comparison}
+\label{sec:training_cost}
+Table~\ref{tab:acquisition_cost} accounts for the full offline simulation hours required to scan candidate epochs, replay deterministic prefixes, and simulate 60-s counterfactual branches. Acquiring the $B=6$ target adaptation set requires 12.17~h in Los Angeles, 35.58~h in Jinan, and 28.08~h in Salt Lake City; the shared 411-group multi-city source library represents a one-time offline investment of 1,321.74 simulated hours amortized across unseen target cities.
+
+\begin{table}[!t]
+\centering
+\caption{Offline Simulation Cost for Counterfactual Label Acquisition (Hours)}
+\label{tab:acquisition_cost}
+\footnotesize
+\setlength{\tabcolsep}{3.3pt}
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+Label Bank & Scan & Prefix & Branch & Selected ($B{=}6$) & Full Archive\\
+\midrule
+Los Angeles & 1.91 & 9.93 & 0.33 & 12.17 & 65.44\\
+Jinan & 5.72 & 29.07 & 0.80 & 35.58 & 265.45\\
+Salt Lake City & 3.81 & 23.47 & 0.80 & 28.08 & 165.14\\
+Shared source & 15.24 & 1,264.57 & 41.93 & 1,321.74 & 1,321.74\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+To ensure strict training-information and budget parity against RL, we trained a privileged truth-reward Double-DQN baseline (\textbf{MPLight-CV Truth-Reward}) from scratch across three training seeds per city. At every 10-s step during training, this RL baseline receives the exact ground-truth one-hop light-cone cost \eqref{eq:lightcone_cost} while remaining restricted to 10\% CV observations at deployment, with total target simulator hours matched exactly to the $B=6$ column of Table~\ref{tab:acquisition_cost}. Despite full reward privilege, truth-reward Double-DQN averages \textbf{1,271.9~veh-h} in Los Angeles (suffering severe congestion with $<50\%$ trip completion on 9/10 seeds across all three training initializations), \textbf{601.6~veh-h} in Jinan, and \textbf{97.1~veh-h} in Salt Lake City—yielding a three-city composite of \textbf{656.9~veh-h}. By comparison, \method\ ($B=6$) achieves \textbf{766.7}, \textbf{595.5}, and \textbf{116.3~veh-h} (composite \textbf{492.8~veh-h}, saving \textbf{164.1~veh-h}) with severe congestion on only 1/10 Los Angeles seeds. This confirms that matched counterfactual contrasts combined with cross-city source priors extract substantially stronger control policies per target simulator hour than scalar temporal-difference updates.
+
+% ================================================================
+% VI. DISCUSSION AND LIMITATIONS
+% ================================================================
+\section{Discussion and Limitations}
+\label{sec:discussion}
+
+\textit{1) Operational regimes of counterfactual transfer:} Cross-city counterfactual phase ranking delivers its largest impact on capacity-constrained, spillback-prone corridors under sparse CV sensing and severe target label scarcity. In six-group Los Angeles, transferred preferences eliminate arterial gridlock and outperform target-only learning, source-placebo controls, and equal-budget truth-reward RL by wide margins. On less saturated networks with regular local dynamics (e.g., 36-group Jinan or uncongested Salt Lake City corridors), local target rankers and analytical conservation pressure already approach near-optimal flow, indicating clear complementarity between learned transfer and analytical pressure rules.
+
+\textit{2) Out-of-sample generalization and adaptation boundaries:} On four additional unseen Los Angeles test seeds, the deployed \method\ ($B=6$) controller maintains 292.1~s mean waiting, 795.3~veh-h, zero collisions, and 0/4 severe-congestion runs (compared with 1,275.8~veh-h and 4/4 severe congestion across all three seeds of equal-budget truth-reward Double-DQN). Across three supplementary independent adaptation draws on these seeds, source transfer consistently lowered Los Angeles vehicle-hours relative to same-budget target-only learning at both $B=6$ (saving 8.6--81.0~veh-h) and $B=36$ (saving 105.6--273.7~veh-h, averaging 62.1~veh-h across all cities and draws at $B=36$). Because unconstrained ultra-few-shot cross-validation ($B=6$) can exhibit draw-to-draw variance when it sharply down-weights the source prior, incorporating shrinkage priors on $\omega^\star$ and data-driven multi-pool selection offers a direct path to further stabilizing few-shot adaptation.
+
+\textit{3) Practical deployment considerations:} Offline target adaptation requires a calibrated microscopic simulator for counterfactual branching, although zero-shot deployment ($B=0$) requires no target simulation. Online operation further assumes an estimate of CV penetration $p_{\mathrm{CV}}$ (obtainable via real-time penetration estimators~\cite{zhao2022maximum}), approximately uniform CV spatial sampling, and standard internal-box presence detection for safe clearance extension.
+
+% ================================================================
+% VII. CONCLUSION
+% ================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+
+This paper presented \method, a counterfactual phase-cost transfer framework for urban traffic signal control under sparse 10\% CV observability. Combining 1-Hz shockwave and arrival--service conservation estimators, exact shared-prefix counterfactual branching over a one-hop light cone, a 78-dimensional endpoint-preserving antisymmetric pairwise ranker, and a demand-confirmed maximum-red safeguard, \method\ transfers actionable phase-competition preferences across heterogeneous cities with minimal target supervision. Across 1,200 held-out evaluations in Los Angeles, Jinan, and Salt Lake City, six-group \method\ achieves the lowest composite waiting time (156.00~s) and vehicle-hours (492.8~veh-h) among 19 non-oracle controllers, outperforming same-budget target-only learning ($-134.0$~veh-h, $p=0.0177$), zero-shot DRL ($p<0.001$), and equal-budget privileged Double-DQN ($-164.1$~veh-h), while preventing spillback gridlock and generalizing smoothly from 5\% to 100\% CV penetration without retraining. Future work will integrate joint online penetration estimation, regularized data-driven multi-pool selection, and field validation under non-uniform CV fleet distributions.
+
+% ================================================================
+% APPENDIX
+% ================================================================
+\appendices
+\section{Proofs of Theoretical Properties}
+\label{app:proofs}
+
+\begin{IEEEproof}[Proof of Proposition~\ref{prop:offset}]
+Adding any group-specific constant $c_g$ to $Y_g(a)$ shifts the group mean $\frac{1}{K_g}\sum_{a'}Y_g(a')$ by $c_g$, leaving both the numerator $Y_g(a)-\frac{1}{K_g}\sum_{a'}Y_g(a')$ and the raw span $\rho_g=\max_{a'}Y_g(a')-\min_{a'}Y_g(a')$ unchanged. Thus $z_g(a)$ and $t_{gij}=z_g(a_i)-z_g(a_j)$ are invariant. For any positive rescaling $c>0$, if $\rho_g\ge\sigma_{\min}$ and $c\rho_g\ge\sigma_{\min}$, then $\sigma_g=\rho_g$ and the rescaled scale equals $c\rho_g$; hence $c$ cancels in $z_g(a)$ and $t_{gij}$.
+\end{IEEEproof}
+
+\begin{IEEEproof}[Proof of Proposition~\ref{prop:expressivity}]
+From \eqref{eq:antisym}, swapping $i$ and $j$ yields $\widehat\delta_{gji}=-\widehat\delta_{gij}$, so summing \eqref{eq:borda} gives $\sum_{i=1}^{K_g}P_g(a_i)=\frac{1}{K_g-1}\sum_{i\ne j}\widehat\delta_{gij}=0$. When $\widehat\delta_{gij}=z_g(a_i)-z_g(a_j)$ for all $i\ne j$ and $\sum_{j=1}^{K_g}z_g(a_j)=0$, we obtain
+\begin{align*}
+  P_g(a_i)
+  &=\frac{1}{K_g-1}\sum_{j\ne i}\bigl(z_g(a_i)-z_g(a_j)\bigr) \\
+  &=\frac{1}{K_g-1}\bigl[(K_g-1)z_g(a_i)+z_g(a_i)\bigr]\\
+  &=\frac{K_g}{K_g-1}z_g(a_i),
+\end{align*}
+which preserves the exact cost ordering of $z_g(a)$. For the quadratic counterexample, set $d_\phi=\phi_g(a_i)-\phi_g(a_j)$ and $m_\phi=\tfrac{1}{2}(\phi_g(a_i)+\phi_g(a_j))$ so that $\phi_g(a_i)=m_\phi+\tfrac{1}{2}d_\phi$ and $\phi_g(a_j)=m_\phi-\tfrac{1}{2}d_\phi$. Group centering cancels in the pairwise contrast:
+\begin{align*}
+  z_g(a_i)-z_g(a_j) &= \phi_g(a_i)^\top Q\phi_g(a_i) - \phi_g(a_j)^\top Q\phi_g(a_j)\\
+  &= 2d_\phi^\top Q m_\phi.
+\end{align*}
+For any fixed nonzero $d_\phi$ and fixed $x_g$, because $Q\succ 0$, $2d_\phi^\top Q m_\phi$ varies strictly along $m_\phi$ and cannot be determined from $[x_g,d_\phi]$ alone, whereas $u_{gij}=[x_g,d_\phi,m_\phi]$ determines it exactly.
+\end{IEEEproof}
+
+\begin{IEEEproof}[Proof of Proposition~\ref{prop:regret}]
+Under $\RMS(\widehat T^{\mathrm{full}})\ge\max(\RMS(\widehat T^{\mathrm{OOF}}),10^{-9})$, \eqref{eq:tau_cal} reduces to $\tau_{\mathrm{cal}}=\RMS(\widehat T^{\mathrm{OOF}})/\RMS(\widehat T^{\mathrm{full}})\le 1$, yielding $\RMS(\tau_{\mathrm{cal}}\widehat T^{\mathrm{full}})=\RMS(\widehat T^{\mathrm{OOF}})$. Let $a_g^\star\in\argmin_{a\in\mathcal{A}_g}z_g(a)$. Since $\widehat a_g$ minimizes $F_g(a)$, we have $F_g(\widehat a_g)\le F_g(a_g^\star)$ and $\tilde z_g(\widehat a_g)-\tilde z_g(a_g^\star)=\frac{K_g}{K_g-1}R_g(\widehat a_g)$. Therefore,
+\begin{align*}
+  R_g(\widehat a_g)
+  &=\frac{K_g-1}{K_g}\bigl[\tilde z_g(\widehat a_g)-\tilde z_g(a_g^\star)\bigr]\\
+  &\le\frac{K_g-1}{K_g}\bigl[\tilde z_g(\widehat a_g)-F_g(\widehat a_g)+F_g(a_g^\star)-\tilde z_g(a_g^\star)\bigr]\\
+  &\le\frac{2(K_g-1)}{K_g}\|F_g-\tilde z_g\|_\infty.
+\end{align*}
+Substituting $F_g=(1-\omega^\star)\tau_{\mathrm{cal}}\widehat T_g^{\mathrm{full}}+\omega^\star\widehat S_g$ and applying the triangle inequality completes the proof of \eqref{eq:regret_bound}.
+\end{IEEEproof}
+
+\begin{IEEEproof}[Proof of Proposition~\ref{prop:maxred}]
+With zero CV presence on lane $\ell$, $n_\ell^{\mathrm{CV}}(t)=0$ and clause~\eqref{eq:clause1} is false. With zero observed CV arrivals ($\Delta A_\ell^{\mathrm{CV}}(s)=0$ for all $s\le t$), \eqref{eq:ema_arrival} yields $\hat\lambda_{\ell,300}(t)=\lambda_0 e^{-t/300}$ (for $\Delta t_s=1$~s, $(e^{-1/300})^t=e^{-t/300}$). For $M_g\ge 2.8$, the red-age threshold in clause~\eqref{eq:clause2} satisfies $\clip(75M_g,140,310)\ge 210$~s. Since elapsed red duration cannot exceed time since initialization ($t\ge\tau_{\mathrm{red},\ell}\ge 210$~s), we have $\hat\lambda_{\ell,300}(t)\le 0.04\,e^{-210/300}\approx 0.01986<0.020$, so the arrival-rate condition in~\eqref{eq:clause2} fails whenever the red-age threshold is met.
+\end{IEEEproof}
+
+% ================================================================
+% REFERENCES
+% ================================================================
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+% ================================================================
+% BIOGRAPHIES (Placeholder for later completion)
+% ================================================================
+% \begin{IEEEbiography}[{\includegraphics[width=1in,height=1.25in,clip,keepaspectratio]{figures/Yifan Zhang.jpg}}]{Yifan Zhang} ... \end{IEEEbiography}
+% \begin{IEEEbiography}[{\includegraphics[width=1in,height=1.25in,clip,keepaspectratio]{figures/Haoming Li.jpg}}]{Haoming Li} ... \end{IEEEbiography}
+% \begin{IEEEbiography}[{\includegraphics[width=1in,height=1.25in,clip,keepaspectratio]{figures/Liang Zheng.jpg}}]{Liang Zheng} ... \end{IEEEbiography}
+% \begin{IEEEbiography}[{\includegraphics[width=1in,height=1.25in,clip,keepaspectratio]{figures/Qifan Zhang.jpg}}]{Qifan Zhang} ... \end{IEEEbiography}
+
+\end{document}

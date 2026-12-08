@@ -1,0 +1,762 @@
+\documentclass[journal]{IEEEtran}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb,amsfonts,amsthm}
+\usepackage[ruled,linesnumbered]{algorithm2e}
+\usepackage{array,booktabs,multirow,threeparttable}
+\usepackage{graphicx,cite,url}
+\usepackage{stfloats}
+\usepackage[pagebackref=false]{hyperref}
+\graphicspath{{figures/}}
+
+\newcommand{\method}{CFCMT-LQ}
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\ind}{\mathbf{1}}
+\DeclareMathOperator*{\argmin}{arg\,min}
+\DeclareMathOperator*{\argmax}{arg\,max}
+\DeclareMathOperator{\clip}{clip}
+
+\newtheorem{theorem}{Theorem}
+\newtheorem{remark}{Remark}
+
+\hyphenation{op-tical net-works semi-conduc-tor IEEE-Xplore pen-e-tra-tion ob-serv-abil-i-ty de-con-found-ing spill-back}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue,
+  citecolor=blue,
+  urlcolor=blue,
+  pdftitle={Causal-Factored Latent Queue Transfer for Zero-Shot Cross-City Traffic Signal Control Under Sparse Connected-Vehicle Observation},
+  pdfauthor={Yifan Zhang, Haoming Li, Liang Zheng, and Qifan Zhang},
+  pdfsubject={IEEE Transactions on Vehicular Technology}
+}
+
+\begin{document}
+
+% ================================================================
+% TITLE AND AUTHOR BLOCK
+% ================================================================
+\title{Causal-Factored Latent Queue Transfer for Zero-Shot Cross-City Traffic Signal Control Under Sparse Connected-Vehicle Observation}
+
+\author{Yifan~Zhang, Haoming~Li, Liang~Zheng, and Qifan~Zhang%
+\thanks{This work was supported in part by the National Natural Science Foundation of China under Grant No. 72371251, in part by the Natural Science Fund for Distinguished Young Scholars of Hunan Province of China under Grant No. 2024JJ2080, and in part by the Key Research and Development Program of Hunan Province of China under Grant No. 2024JK2007. \textit{(Yifan Zhang and Haoming Li contributed equally to this work.) (Corresponding author: Liang Zheng.)}}%
+\thanks{Yifan Zhang and Liang Zheng are with the School of Traffic and Transportation Engineering, Central South University, Changsha 410075, China (e-mail: 204201048@csu.edu.cn; zhengliang@csu.edu.cn).}%
+\thanks{Haoming Li is with the Department of Transportation Engineering, School of Ocean and Civil Engineering, Shanghai Jiao Tong University, Shanghai 200240, China (e-mail: lihaoming@sjtu.edu.cn).}%
+\thanks{Qifan Zhang is with the Faculty of Information Technology, Monash University Malaysia, Subang Jaya 47500, Malaysia (e-mail: zhangqifan0419@gmail.com).}}
+
+\markboth{IEEE Transactions on Vehicular Technology}%
+{Zhang \MakeLowercase{\textit{et al.}}: Causal-Factored Latent Queue Transfer for Zero-Shot Cross-City Traffic Signal Control}
+
+\maketitle
+
+% ================================================================
+% ABSTRACT
+% ================================================================
+\begin{abstract}
+Adaptive traffic signal control using connected-vehicle (CV) telemetry degrades sharply at low market penetration, where unequipped vehicles conceal queues and destabilize cross-city policy transfer. We propose \textbf{Causal-Factored Cross-City Latent Queue Transfer (\method)}, a zero-target-label framework that transfers physically interpretable latent lane states across cities rather than topology-coupled control policies. Trained on 16~h of passive source simulations across six urban domains without counterfactual branching, \method\ excludes five raw static road-geometry covariates from its learned residual heads and factors latent lane-state estimation into three sparse causal mechanisms—halted queues, moving demand, and downstream occupancy—anchored on 1-Hz shockwave and conservation physics. A deterministic joint physical sandwich projection enforces observed-CV lower bounds—and lane storage feasibility whenever observed bounds are storage-feasible—before coupling directly with analytical Max-Pressure control without target-city parameter tuning; an optional Red-Gated Empirical-Bayes-inspired affine calibration layer supports bounded few-shot adaptation. We prove conditional joint physical feasibility and error non-expansiveness, single-step action-margin preservation, and a practical point-queue Lyapunov drift bound connecting CV estimation error and surrogate-law discrepancy to time-averaged queue length. Across 5,520 distinct SUMO~1.22.0 evaluation cells (6,000 logged records) spanning Los Angeles, Jinan, and Salt Lake City, zero-shot \method\ at 10\% CV achieves the leading zero-shot three-city waiting time (159.48~s), system vehicle-hours (490.62~veh-h), and lowest observed zero-shot non-oracle Los Angeles collapse rate (1/20 = 5\%, tied with its two few-shot MP variants and Oracle-SAGP, versus 10\%--100\% for all non-\method\ partial-CV comparators). Sequential ablation lowers waiting from 260.76~s (19/20 collapses) to 197.91~s (4/20) and 159.48~s (1/20); in the disjoint 10-seed replication cohort, zero-shot \method\ clears 6/8 Holm-adjusted comparisons, while penetration-matched models empirically lower waiting monotonically from 208.44~s at 5\% CV to 103.95~s at 100\% CV (within 2.32~s of full-state Oracle-MP).
+\end{abstract}
+
+\begin{IEEEkeywords}
+Traffic signal control, connected vehicles, sparse observability, cross-city transfer learning, latent queue estimation, Max-Pressure control, vehicular networks.
+\end{IEEEkeywords}
+
+% ================================================================
+% I. INTRODUCTION
+% ================================================================
+\section{Introduction}
+\label{sec:intro}
+
+\IEEEPARstart{C}{onnected}-vehicle (CV) telemetry broadcast over vehicle-to-infrastructure (V2I) links enables urban traffic signal controllers to monitor intersection queues without dense inductive loops or roadside radar~\cite{feng2015realtime,tiaprasert2015queue,guo2019urban,zhao2022maximum}. During realistic early deployment (e.g., market penetration $p_{\mathrm{CV}}=10\%$), however, roughly 90\% of approaching vehicles remain invisible to roadside receivers~\cite{zhang2021partial,mo2022cvlight}. Classical pressure controllers~\cite{varaiya2013maxpressure} rely on accurate queue observability; when applied directly to raw 10\% CV counts, invisible queued vehicles routinely cause approaches to appear empty, while deep reinforcement learning (RL) suffers from severe state aliasing and reward variance.
+
+Existing remedies encounter two structural obstacles under cross-city deployment. Analytic queue estimators fuse shockwave tail tracking with arrival--service conservation laws~\cite{liu2009realtime,comert2009queue,tiaprasert2015queue}, stabilizing partial-CV pressure rules substantially, yet fixed kinematic heuristics retain systematic estimation errors across diverse turning movements, discharge patterns, and downstream spillback regimes. Cross-city RL transfer frameworks~\cite{zang2020metalight,jiang2024gesa,jiang2024xlight,sun2024crosslight} amortize multi-city experience by transferring policies or value functions across urban networks. Extending direct policy transfer to sparse 10\% CV sensing across heterogeneous phase cardinalities ($K_i \in \{2,4,8\}$) and road geometries, however, remains challenging due to combined sensing sparsity and topological shift.
+
+We advance a different design principle: \emph{cross-city traffic-control transfer under sparse V2I sensing should transfer physically interpretable latent lane states rather than topology-dependent control policies.} Although intersection phase structures vary arbitrarily across cities, every controlled lane obeys local traffic-flow and sparse-probe sensing physics—stochastic arrivals, shockwave queue buildup, saturation discharge, and finite storage. By transferring a topology-independent residual estimator of three latent lane states (halted queue, moving demand, and downstream occupancy) under locally parameterized physical anchors and feeding reconstructed effective lane demand into analytical Max-Pressure control~\cite{varaiya2013maxpressure} without target-city parameter tuning, control transfers across arbitrary intersection layouts with zero target-domain labels.
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=\textwidth]{fig1_framework.pdf}
+\caption{Overview of the \method\ framework under sparse connected-vehicle observation ($p_{\mathrm{CV}}=10\%$). (a) A 1-Hz causal observer computes penetration-compensated arrival rates, shockwave and conservation queue estimates, and physical anchors from CV-filtered telemetry. (b) Three deconfounded causal mechanism heads ($\mathcal{M}_{1a}$, $\mathcal{M}_{1b}$, $\mathcal{M}_2$) trained on 16~h of passive source simulations predict residuals around physical anchors while excluding five raw static road-geometry features; an optional Red-Gated EB affine layer supports few-shot calibration. (c) A deterministic joint physical sandwich projection enforces observed-CV lower bounds—and lane storage feasibility $\hat{h}_\ell+\hat{m}_\ell\le C_\ell$ whenever observed bounds are storage-feasible—before reconstructing effective lane demand. (d) Analytical Max-Pressure selects phases at $\Delta t=10$-s intervals under a shared occupancy-checked clearance executor.}
+\label{fig:framework_overview}
+\end{figure*}
+
+Two failure modes observed in our multi-city evaluation must be resolved to make latent-state transfer work reliably in closed loop. First, including raw static road-geometry features (lane length, speed limit, storage capacity, free-flow travel time, and downstream lane length) in nonlinear tree learners coincides with catastrophic arterial collapse on unseen short-block corridors (19/20 Los Angeles collapses), even when offline teacher-forced error looks small. Second, even after excluding raw static geometry, monolithic unfactored estimators entangle halted queue buildup, approaching moving demand, and downstream occupancy within every predictor, still trailing analytical physics baselines in closed-loop waiting time.
+
+To address both failure modes, we introduce \textbf{Causal-Factored Cross-City Latent Queue Transfer (\method)} (Fig.~\ref{fig:framework_overview}), whose contributions are threefold:
+\begin{enumerate}
+    \item \textbf{Deconfounded Causal-Factored Latent Lane-State Transfer:} Using 16~h of passive source simulations across six domains (zero counterfactual branching), \method\ excludes five raw static-geometry columns from learned residual trees (retaining geometry inside deterministic physical anchors, physics-derived dynamic quantities such as expected free-flow moving counts, dimensionless ratios, and storage bounds) and factors residual estimation into three knowledge-guided causal parent sets ($\mathcal{M}_{1a}$: 28 parents for halted queue; $\mathcal{M}_{1b}$: 16 for moving demand; $\mathcal{M}_2$: 15 for downstream occupancy; exact 48-feature union). Zero-shot \method\ lowers offline effective-demand and downstream-occupancy root-mean-square error (RMSE) relative to analytical conservation estimation on all three held-out target cities.
+    \item \textbf{Joint Physical Sandwich Projection and Analytical Control Guarantees:} We design a coupled projection enforcing observed-CV lower bounds and conditional lane storage capacity $\hat{h}_\ell + \hat{m}_\ell \le C_\ell$, and prove three formal results (Appendix~\ref{app:proofs}): conditional joint physical feasibility and error non-expansiveness (Theorem~\ref{thm:sandwich}), effective-demand sensitivity with exact single-step action-margin preservation (Theorem~\ref{thm:margin}), and a practical point-queue Lyapunov drift bound explicitly linking CV estimation error and surrogate-law discrepancy to time-averaged queue length for the deployed controller (Theorem~\ref{thm:lyapunov}).
+    \item \textbf{Pre-Registered Multi-City Evaluation, Ablation, and Penetration Analysis:} Across 5,520 distinct SUMO~1.22.0 evaluation cells in Los Angeles, Jinan, and Salt Lake City, zero-shot \method\ with Max-Pressure achieves leading zero-shot three-city waiting time (159.48~s), vehicle-hours (490.62~veh-h), completion (86.79\%), and lowest observed zero-shot non-oracle Los Angeles collapse rate (1/20 = 5\%, tied with its two few-shot MP variants and Oracle-SAGP, versus 10\%--100\% for all non-\method\ partial-CV comparators). Sequential ablation lowers waiting from 260.76~s (19/20 collapses) to 197.91~s (4/20) and 159.48~s (1/20). We report all pre-registered confirmatory tests transparently alongside disjoint 10-seed replication (6/8 Holm-adjusted $p<0.05$), three-draw adaptation analysis (showing zero-shot beats few-shot on average while Red-Gated EB cuts observed between-draw SD by $3.20\times$ versus target-only learning), and a five-level penetration study empirically lowering waiting monotonically from 208.44~s at 5\% CV to 103.95~s at 100\% CV (within 2.32~s of Oracle-MP).
+\end{enumerate}
+
+The remainder of this paper reviews related literature (Section~\ref{sec:related}), formulates the partial-CV observation model and transfer objective (Section~\ref{sec:problem}), details \method\ and its theoretical guarantees (Section~\ref{sec:method}), reports multi-city empirical evaluations (Section~\ref{sec:experiments}), discusses operational boundaries and limitations (Section~\ref{sec:discussion}), and concludes (Section~\ref{sec:conclusion}).
+
+% ================================================================
+% II. RELATED WORK
+% ================================================================
+\section{Related Work}
+\label{sec:related}
+
+\subsection{Queue Estimation and Signal Control Under Partial CV Sensing}
+Estimating intersection queues from sparse probe trajectories has been studied through shockwave identification~\cite{liu2009realtime}, analytical probe-sample error bounds~\cite{comert2009queue,comert2011analytical}, and real-time CV trajectory fusion~\cite{tiaprasert2015queue,feng2015realtime,zhao2022maximum}. At low market penetration, unobserved human-driven vehicles induce severe state aliasing~\cite{guo2019urban}. Recent signal controllers address sparse detection via partial-observation RL~\cite{zhang2021partial}, contextual stochastic signal optimization~\cite{tan2025contextual}, and asymmetric actor--critic learning such as CVLight~\cite{mo2022cvlight}, whose training critic incorporates features from both equipped CVs and unequipped vehicles while restricting the deployed actor to CV observations. Rather than coupling state inference with city-specific Q-functions, \method\ learns lane-level residuals around causal shockwave and conservation anchors, decoupling physical state estimation from downstream signal optimization.
+
+\subsection{Analytical Max-Pressure and Learning-Based Pressure Control}
+Varaiya's Max-Pressure (MP) control~\cite{varaiya2013maxpressure} establishes point-queue throughput stability under complete queue knowledge and has been extended to arterial stabilization~\cite{kouvelas2014maximum}, travel-time pressure~\cite{mercader2020max}, cyclical phase structures~\cite{levin2020max}, and delay-based formulations~\cite{liu2022novel}. In learning-based signal control~\cite{wei2020recent,chu2020multi}, PressLight~\cite{wei2019presslight} incorporates pressure rewards into deep RL, while FRAP~\cite{zheng2019frap}, MPLight~\cite{chen2020thousandlights}, CoLight~\cite{wei2019colight}, AttendLight~\cite{oroojlooy2020attendlight}, and Advanced-CoLight~\cite{zhang2022expression} exploit phase-competition invariants and graph attention. Instead of replacing analytical pressure with neural policies trained via Double-DQN~\cite{vanhasselt2016double}, \method\ supplies transferred physical lane-state estimates directly to analytical MP (and spillback-aware pressure variants), combining learned sparse-CV inference with analytical control structure.
+
+\subsection{Cross-City Transfer and Causal Generalization}
+Transferring signal controllers across heterogeneous road topologies and demand profiles remains challenging~\cite{xu2021hierarchically}. MetaLight~\cite{zang2020metalight} applies gradient-based meta-RL, GESA~\cite{jiang2024gesa} standardizes intersection state--action representations, X-Light~\cite{jiang2024xlight} employs dual-transformer meta-policies, CrossLight~\cite{sun2024crosslight} pairs offline multi-city pretraining with online target fine-tuning, and PromptGAT~\cite{da2024promptgat} bridges dynamics gaps via prompt learning. Concurrently, causal representation learning~\cite{bengio2020meta,scholkopf2021causal,feng2022factored} emphasizes restricting predictors to sparse mechanism-specific parents to improve robustness under domain shift. \method\ applies this perspective to vehicular networks by excluding raw static geometry from residual trees and separating halted queue, moving demand, and downstream occupancy into distinct knowledge-guided parent sets.
+
+% ================================================================
+% III. PROBLEM FORMULATION AND PARTIAL-CV OBSERVATION MODEL
+% ================================================================
+\section{Problem Formulation and Partial-CV Observation Model}
+\label{sec:problem}
+
+\subsection{Nested Partial-CV Sampling and 1-Hz Causal Observer}
+Consider a signalized urban traffic network with intersections $\mathcal{I}$. Each intersection $i \in \mathcal{I}$ manages controlled incoming lanes $\mathcal{L}_{\mathrm{in}}(i)$ and immediate outgoing lanes $\mathcal{L}_{\mathrm{out}}(i)$, selecting a phase $a$ from its currently feasible green phase set $\mathcal{A}_i$ (with nominal cardinality $K_i \ge 2$, or singleton during clearance/minimum green) at $\Delta t = 10$-s epochs subject to minimum green, yellow, and occupancy-checked all-red clearance rules in SUMO~\cite{lopez2018microscopic}.
+
+Under market penetration $p_{\mathrm{CV}} \in (0,1]$, each vehicle $v$ under traffic seed $\xi$ receives trip-persistent CV membership via a deterministic hash $h(\xi,v) \in [0,1)$ (bypassing directly to $1$ when $p_{\mathrm{CV}}=1$):
+\begin{equation}
+  \mathrm{CV}(v;\xi,p_{\mathrm{CV}}) = \ind\{h(\xi,v) < p_{\mathrm{CV}}\},
+  \label{eq:cv_hash}
+\end{equation}
+where $\ind\{\cdot\}$ denotes the indicator function. Equation~\eqref{eq:cv_hash} ensures nested CV populations across penetration sweeps: whenever $p_1 < p_2$, every equipped vehicle at $p_1$ remains equipped at $p_2$. In simulation, the observer enumerates tracked lane vehicle IDs solely to apply the hash filter~\eqref{eq:cv_hash} and reads kinematic telemetry exclusively from equipped CVs; thus all phase-scoring features rely strictly on CV-filtered observations, signal timings, and static road geometry. Independently, all adaptive controllers share an identical physical clearance executor that monitors aggregate internal junction-box occupancy solely to extend all-red safety clearance.
+
+At 1-Hz intervals ($\Delta t_s = 1$~s, with lane lengths floored at $5.0$~m and speed limits at $1.0$~m/s), the observer tracks for each lane $\ell$ the equipped vehicle count $n_\ell^{\mathrm{CV}}(t)$, halted CV count $h_\ell^{\mathrm{CV}}(t)$ (speed $<0.1$~m/s), moving CV count $m_\ell^{\mathrm{CV}}(t) = n_\ell^{\mathrm{CV}}(t) - h_\ell^{\mathrm{CV}}(t)$, slow CV count $n_{\ell,\mathrm{slow}}^{\mathrm{CV}}(t)$ (speed $<3.0$~m/s), mean CV speed $\bar{v}_\ell^{\mathrm{CV}}(t)$, CV spatial occupancy percentage $o_\ell^{\mathrm{CV}}(t) = \min(100,\,100 L_{\mathrm{veh}} n_\ell^{\mathrm{CV}}(t)/L_\ell)$ with effective vehicle length $L_{\mathrm{veh}}=5.0$~m, farthest halted CV distance to the stop line $d_{\max,\ell}^{\mathrm{CV}}(t)$ (plus its red-window maximum), cumulative and peak halted CV waiting time (resetting once speed exceeds $2.5$~m/s), elapsed time since the last CV observation $t_{\mathrm{CV},\ell}(t)$, and elapsed red/green durations $(\tau_{\mathrm{red},\ell}(t),\tau_{\mathrm{green},\ell}(t))$. Letting $\Delta A_\ell^{\mathrm{CV}}(t)$ count previously unseen equipped CV IDs newly entering lane $\ell$ (retaining up to 2,048 recent seen IDs per lane, with an initial 1-s observer update executed prior to the first decision), two causal exponential moving averages (EMAs) update penetration-compensated arrival rates for $\tau_w \in \{60, 300\}$~s from prior $\hat{\lambda}_{\ell,\tau_w}(0) = 0.04$~veh/s:
+\begin{equation}
+\begin{split}
+  \hat{\lambda}_{\ell,\tau_w}(t) &= e^{-\Delta t_s/\tau_w}\hat{\lambda}_{\ell,\tau_w}(t-\Delta t_s)\\
+  &\quad + \bigl(1-e^{-\Delta t_s/\tau_w}\bigr)\frac{\Delta A_\ell^{\mathrm{CV}}(t)}{p_{\mathrm{CV}}\Delta t_s}.
+\end{split}
+  \label{eq:ema_arrival}
+\end{equation}
+
+Let $v_{\max,\ell}$ denote lane speed limit, $L_{\mathrm{jam}} = 7.5$~m jam spacing, $C_\ell = L_\ell / L_{\mathrm{jam}}$ nominal storage capacity, and $s_{\mathrm{sat}} = 0.45$~veh/s nominal saturation discharge rate. Following shockwave tail tracking~\cite{liu2009realtime}, a decaying queue-tail memory $d_\ell^{\mathrm{mem}}(t)$ decreases by $s_{\mathrm{sat}}L_{\mathrm{jam}}\Delta t_s$ during green, updates upward whenever $d_{\max,\ell}^{\mathrm{CV}}(t) > d_\ell^{\mathrm{mem}}(t)$, and resets to zero upon free-flow green discharge strictly within $20$~m of the stop line (speed $>0.45 v_{\max,\ell}$ and $\ge 3.0$~m/s with $h_\ell^{\mathrm{CV}}(t)=0$). The shockwave queue estimate is
+\begin{equation}
+  \hat{q}_{\mathrm{sw},\ell}(t) = \max\!\left(
+    \frac{h_\ell^{\mathrm{CV}}(t)}{p_{\mathrm{CV}}},\,
+    \frac{\max\{d_{\max,\ell}^{\mathrm{CV}}(t),\,d_\ell^{\mathrm{mem}}(t)\}}{L_{\mathrm{jam}}}
+  \right).
+  \label{eq:q_sw}
+\end{equation}
+To cover CV arrival droughts, a causal arrival--service conservation queue integrates $\hat{\lambda}_{\ell,300}(t)$ against green service ($G_\ell(t)=1$ when $\ell$ holds green or is an uncontrolled exit, and $0$ otherwise):
+\begin{equation}
+\begin{split}
+  \tilde{q}_{\mathrm{cons},\ell}(t) &= \max\!\Bigl(0,\,
+    \hat{q}_{\mathrm{cons},\ell}(t-\Delta t_s)\\
+    &\quad + \hat{\lambda}_{\ell,300}(t)\Delta t_s
+    - G_\ell(t)s_{\mathrm{sat}}\Delta t_s\Bigr),
+\end{split}
+  \label{eq:q_cons_raw}
+\end{equation}
+capped by $n_{\ell,\mathrm{slow}}^{\mathrm{CV}}(t)/p_{\mathrm{CV}}$ under the free-flow discharge condition to yield $\bar{q}_{\mathrm{cons},\ell}(t)$ and bounded by storage capacity:
+\begin{equation}
+  \hat{q}_{\mathrm{cons},\ell}(t) = \min\!\left(
+    C_\ell,\;
+    \max\!\left(\bar{q}_{\mathrm{cons},\ell}(t),\,\frac{d_{\max,\ell}^{\mathrm{CV}}(t)}{L_{\mathrm{jam}}}\right)
+  \right).
+  \label{eq:q_cons}
+\end{equation}
+
+\subsection{Latent Lane-State Transfer Objective and Static-Geometry Confounding}
+At each control epoch $t$, the ground-truth state of controlled incoming lane $\ell$ consists of halted count $h_\ell^\star(t)$, moving count $m_\ell^\star(t)$, and mean downstream outgoing-lane occupancy percentage $o_{\mathrm{down},\ell}^\star(t) \in [0,100]$. Effective lane demand matching full-state pressure benchmarks is
+\begin{equation}
+  q_{\mathrm{eff},\ell}^\star(t) = 1.35\,h_\ell^\star(t) + 0.35\,m_\ell^\star(t) + 0.025\,o_{\mathrm{frac},\ell}^\star(t),
+  \label{eq:q_eff_true}
+\end{equation}
+where $o_{\mathrm{frac},\ell}^\star(t) \ge 0$ is simulator-reported fractional lane occupancy.
+
+Given passive source trajectories $\mathcal{D}_{\mathrm{src}}$ collected across heterogeneous source domains, our goal is to learn a topology-independent residual mapping from CV-filtered observations to bounded latent lane states $(\hat{h}_\ell, \hat{m}_\ell, \hat{o}_{\mathrm{down},\ell})$ that transfers \emph{zero-shot} (zero target-domain ground-truth labels) to unseen cities with distinct intersection layouts and phase structures.
+
+A structural domain-shift pitfall arises when raw static road-geometry attributes $(L_\ell, v_{\max,\ell}, C_\ell, T_{\mathrm{ff},\ell}, L_{\mathrm{down},\ell})$, with free-flow travel time $T_{\mathrm{ff},\ell} = L_\ell / v_{\max,\ell}$, enter tree-based residual learners directly: link lengths differ starkly between large-block grids and short-block arterials, allowing splits on raw static geometry to overfit source-city demand regimes and extrapolate poorly onto unseen arterial geometries. Excluding these five raw geometry columns from the learned residual heads—while preserving physical scaling through anchors, normalized ratios, and storage bounds—is central to \method.
+
+% ================================================================
+% IV. METHODOLOGY: CFCMT-LQ
+% ================================================================
+\section{Methodology: Causal-Factored Latent Queue Transfer}
+\label{sec:method}
+
+\subsection{Physical Anchors and Deconfounded Causal Mechanisms}
+Rather than regressing vehicle counts directly, \method\ estimates additive residuals around three deterministic physical anchors computed from the 1-Hz CV observer. First, define observed-CV physical lower bounds:
+\begin{align}
+  \underline{h}_\ell(t) &= \max\!\left(h_\ell^{\mathrm{CV}}(t),\;\frac{d_{\max,\ell}^{\mathrm{CV}}(t)}{L_{\mathrm{jam}}}\right),\nonumber\\
+  \underline{m}_\ell(t) &= m_\ell^{\mathrm{CV}}(t),\quad
+  \underline{o}_{\mathrm{down},\ell}(t) = \clip\!\bigl(o_{\mathrm{down},\ell}^{\mathrm{CV}}(t),\,0,\,100\bigr),
+  \label{eq:lower_bounds}
+\end{align}
+where $o_{\mathrm{down},\ell}^{\mathrm{CV}}(t)$ averages $o_k^{\mathrm{CV}}(t)$ over observed outgoing lanes $k \in \mathcal{O}(\ell)$, and $d_{\max,\ell}^{\mathrm{CV}}/L_{\mathrm{jam}}$ acts as a shockwave queue-tail lower proxy. Letting $u_\ell = \max(C_\ell, \underline{h}_\ell)$ and $u_\ell^{(m)} = \max(C_\ell, \underline{m}_\ell)$, the three physical anchors are:
+\begin{align}
+  a_\ell^{(h)}(t) &= \clip\!\bigl(\max(\hat{q}_{\mathrm{sw},\ell}(t),\,\hat{q}_{\mathrm{cons},\ell}(t)),\;\underline{h}_\ell(t),\;u_\ell\bigr),\label{eq:anchor_h}\\
+  a_\ell^{(m)}(t) &= \clip\!\left(\frac{m_\ell^{\mathrm{CV}}(t)}{2p_{\mathrm{CV}}} + \frac{\hat{\lambda}_{\ell,60}(t)\,T_{\mathrm{ff},\ell}}{2},\;\underline{m}_\ell(t),\;u_\ell^{(m)}\right),\label{eq:anchor_m}\\
+  a_\ell^{(o)}(t) &= \clip\!\Biggl(\max\!\biggl(\frac{o_{\mathrm{down},\ell}^{\mathrm{CV}}(t)}{p_{\mathrm{CV}}},\,\frac{100 L_{\mathrm{veh}}\,q_{\mathrm{down},\ell}^{\mathrm{phys}}(t)}{L_{\mathrm{down},\ell}}\biggr),\nonumber\\
+  &\qquad\qquad\qquad\underline{o}_{\mathrm{down},\ell}(t),\;100\Biggr),
+  \label{eq:anchor_o}
+\end{align}
+where $q_{\mathrm{down},\ell}^{\mathrm{phys}} = \max(\hat{q}_{\mathrm{sw,down},\ell},\,\hat{q}_{\mathrm{cons,down},\ell})$ averages outgoing-lane shockwave and conservation queues (with $a_\ell^{(o)}=0$ when $\mathcal{O}(\ell)=\emptyset$). Static geometry enters these deterministic anchors, dimensionless ratios, and storage bounds, whereas the five raw geometry columns are excluded from all learned residual trees.
+
+\begin{table}[!t]
+\centering
+\caption{Causal-Factored Physical Mechanism Specification in \method}
+\label{tab:mechanisms}
+\footnotesize
+\setlength{\tabcolsep}{3.0pt}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}lcl>{\raggedright\arraybackslash}p{0.46\columnwidth}@{}}
+\toprule
+Mech. & Dim. & Anchor & Key Deconfounded Causal Parents\\
+\midrule
+$\mathcal{M}_{1a}$ & 28 & $a_\ell^{(h)}$ in \eqref{eq:anchor_h} & Shared core (9); $\hat{q}_{\mathrm{sw}}$, $\hat{q}_{\mathrm{cons}}$, raw anchor $\max(\hat{q}_{\mathrm{sw}},\hat{q}_{\mathrm{cons}})$ and clipped capacity ratio, CV halted/slow/total counts, halt-distance ratios, CV wait sum/max, expected red arrivals, sibling-lane cues, downstream cons.\ ratio, downstream halted CV density.\\
+$\mathcal{M}_{1b}$ & 16 & $a_\ell^{(m)}$ in \eqref{eq:anchor_m} & Shared core (9); moving \& slow-only CV counts, speed ratio $\bar{v}_\ell^{\mathrm{CV}}/v_{\max,\ell}$, expected free-flow moving $\hat{\lambda}_{\ell,60}T_{\mathrm{ff},\ell}$, 1-hop upstream neighbor mean conservation queue \& 60-s arrival EMA.\\
+$\mathcal{M}_{2}$ & 15 & $a_\ell^{(o)}$ in \eqref{eq:anchor_o} & Downstream CV veh/halt/slow/occ counts, downstream $\hat{q}_{\mathrm{sw}}$, $\hat{q}_{\mathrm{cons}}$, capacity ratio, speed ratio, red/green ages, 300-s arrival EMA, 1-hop downstream neighbor mean queue, observed downstream-lane indicator, $p_{\mathrm{CV}}$.\\
+\midrule
+\multicolumn{4}{@{}l}{\textit{Excluded raw static geometry (5 cols):} $L_\ell, v_{\max,\ell}, C_\ell, T_{\mathrm{ff},\ell}, L_{\mathrm{down},\ell}$.}\\
+\multicolumn{4}{@{}l}{\textit{Exact union:} $28+16+15-9-2-1+1=48$ deconfounded features.}\\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=\textwidth]{fig2_causal_parents.pdf}
+\caption{Mechanism-specific causal parent factorization and offline latent lane-state accuracy. (a) Excluding five raw static-geometry columns yields 48 deconfounded features factored into three sparse parent sets ($\mathcal{M}_{1a}$: 28, $\mathcal{M}_{1b}$: 16, $\mathcal{M}_2$: 15, with exact inclusion--exclusion overlap $28+16+15-9-2-1+1=48$) feeding physical anchors and sandwich bounds. (b) Offline holdout RMSE on effective lane demand $q_{\mathrm{eff}}$ (top) and downstream occupancy (bottom) across Los Angeles, Jinan, and Salt Lake City at $p_{\mathrm{CV}}=10\%$: zero-shot \method\ lowers both errors relative to analytical Cons-GP and Source-Placebo on all three target cities.}
+\label{fig:causal_parents}
+\end{figure*}
+
+Table~\ref{tab:mechanisms} and Fig.~\ref{fig:causal_parents}(a) specify the knowledge-guided parent factorization over the 48 deconfounded features into $\mathbf{z}_\ell^{(h)} \in \R^{28}$ ($\mathcal{M}_{1a}$, halted queue), $\mathbf{z}_\ell^{(m)} \in \R^{16}$ ($\mathcal{M}_{1b}$, moving demand), and $\mathbf{z}_\ell^{(o)} \in \R^{15}$ ($\mathcal{M}_2$, downstream occupancy). The exact parent-set intersections are $|\mathcal{M}_{1a}\cap\mathcal{M}_{1b}| = 9$ (signal ages/status, 60-s/300-s arrival EMAs, scaled CV occupancy, time since last CV, CV presence flag, and $p_{\mathrm{CV}}$), $|\mathcal{M}_{1a}\cap\mathcal{M}_2| = 2$ (downstream halted CV inverse-$p_{\mathrm{CV}}$ density and $p_{\mathrm{CV}}$), $|\mathcal{M}_{1b}\cap\mathcal{M}_2| = 1$ ($p_{\mathrm{CV}}$), and triple intersection $|\mathcal{M}_{1a}\cap\mathcal{M}_{1b}\cap\mathcal{M}_2| = 1$ ($p_{\mathrm{CV}}$), accounting exactly for $28 + 16 + 15 - 9 - 2 - 1 + 1 = 48$ distinct features.
+
+Each mechanism head $k \in \{h, m, o\}$ uses a regularized histogram gradient-boosted regressor~\cite{friedman2001greedy,pedregosa2011scikit} $f_k(\mathbf{z}_\ell^{(k)})$ (up to 150 boosting iterations with default early stopping, learning rate $0.05$, maximum 31 leaves, minimum 40 samples/leaf, $L_2$ penalty $10.0$, squared-error loss) trained offline on passive source rollouts to predict ground-truth residuals $r_\ell^{(k)} = y_\ell^{(k)} - a_\ell^{(k)}$. Source trajectories are collected from standard 1-h rollouts under an 80\%/20\% mixture of conservation and shockwave generalized pressure with zero counterfactual branching or state restores (16~h across six domains and two source seeds = 560,028 lane-epoch rows), weighted so every source domain receives equal total weight mass.
+
+\subsection{Joint Physical Sandwich Projection and Effective Lane Demand}
+Let $\tilde{h}_\ell = a_\ell^{(h)} + \delta_\ell^{(h)}$, $\tilde{m}_\ell = a_\ell^{(m)} + \delta_\ell^{(m)}$, and $\tilde{o}_{\mathrm{down},\ell} = a_\ell^{(o)} + \delta_\ell^{(o)}$ denote unprojected mechanism outputs (with $\delta_\ell^{(k)} = f_k(\mathbf{z}_\ell^{(k)})$ in zero-shot mode). To prevent out-of-distribution residuals from violating physical consistency, \method\ applies a coupled sandwich projection that reserves capacity for observed moving CVs before clipping halted queues, and then clips moving demand against remaining storage:
+\begin{align}
+  \bar{h}_\ell &= \max\!\bigl(\underline{h}_\ell,\; C_\ell - \underline{m}_\ell\bigr),\quad
+  \hat{h}_\ell = \clip\!\bigl(\tilde{h}_\ell,\; \underline{h}_\ell,\; \bar{h}_\ell\bigr),\label{eq:proj_h}\\
+  \bar{m}_\ell &= \max\!\bigl(\underline{m}_\ell,\; C_\ell - \hat{h}_\ell\bigr),\quad
+  \hat{m}_\ell = \clip\!\bigl(\tilde{m}_\ell,\; \underline{m}_\ell,\; \bar{m}_\ell\bigr),\label{eq:proj_m}\\
+  \hat{o}_{\mathrm{down},\ell} &= \clip\!\bigl(\tilde{o}_{\mathrm{down},\ell},\; \underline{o}_{\mathrm{down},\ell},\; 100\bigr).\label{eq:proj_o}
+\end{align}
+When observed lower bounds are storage-feasible ($\underline{h}_\ell + \underline{m}_\ell \le C_\ell$), \eqref{eq:proj_h}--\eqref{eq:proj_m} guarantee $\hat{h}_\ell + \hat{m}_\ell \le C_\ell$; if tight spacing or the tail-distance proxy ever yields $\underline{h}_\ell + \underline{m}_\ell > C_\ell$, the operator preserves observed lower bounds $(\underline{h}_\ell, \underline{m}_\ell)$ cleanly without empty intervals. Reconstructed effective lane demand applies the count-based occupancy proxy $\tilde{o}_{\mathrm{frac}}(h,m) = \clip(L_{\mathrm{veh}}(h+m)/L_\ell, 0, 1)$:
+\begin{equation}
+  \hat{q}_{\mathrm{eff},\ell} = \tilde{q}_{\mathrm{eff}}(\hat{h}_\ell,\hat{m}_\ell) \triangleq 1.35\,\hat{h}_\ell + 0.35\,\hat{m}_\ell + 0.025\,\tilde{o}_{\mathrm{frac}}(\hat{h}_\ell,\hat{m}_\ell).
+  \label{eq:q_eff_hat}
+\end{equation}
+
+\subsection{Universal Analytical Control Coupling}
+At each 10-s epoch, intersection $i$ scans every feasible green phase $a \in \mathcal{A}_i$ in fixed order, replacing the best candidate visited so far only when a phase improves the score by more than numerical tie tolerance $\tau_{\mathrm{tie}} = 10^{-12}$ (an exact maximizer up to $\tau_{\mathrm{tie}}$). Letting $\mathcal{G}_i(a) \subseteq \mathcal{L}_{\mathrm{in}}(i)$ denote incoming lanes served by phase $a$, our primary analytical Max-Pressure (\textbf{MP}) law maximizes $P_i(a;\hat{q})$ without target-city parameter tuning:
+\begin{equation}
+  P_i(a;\hat{q}) = \sum_{\ell \in \mathcal{G}_i(a)} \bigl(\hat{q}_{\mathrm{eff},\ell} - \hat{q}_{\mathrm{down}}(\ell,a)\bigr).
+  \label{eq:mp_score}
+\end{equation}
+For secondary law comparisons without per-city tuning, we also evaluate Generalized Pressure (\textbf{GP}), $S_{\mathrm{GP}}(a) = \sum_{\ell \in \mathcal{G}_i(a)} \hat{q}_{\mathrm{eff},\ell} - 0.02\,\bar{\hat{o}}_{\mathrm{down}}(a)$, and Spillback-Aware GP (\textbf{SAGP}, frozen on two pre-confirmation development seeds), which weights upstream demand by $(1 - 0.85\,\clip((\hat{o}_{\mathrm{down},\ell}-35)/65, 0, 1))$ and subtracts $0.75\sum_{\ell}\hat{q}_{\mathrm{down}}(\ell,a) + 0.02\,\bar{\hat{o}}_{\mathrm{down}}(a)$.
+
+Three exact implementation conventions govern downstream terms across controller families:
+\begin{itemize}
+  \item \emph{Downstream exit aggregation (MP and SAGP):} Full-state Oracle rules resolve $\hat{q}_{\mathrm{down}}(\ell,a)$ and $\hat{o}_{\mathrm{down},\ell}$ over the phase-active outgoing lanes $\mathcal{O}_i(\ell,a)$, whereas partial-CV analytical and learned controllers supply inlet-keyed downstream averages pooled over all mapped outgoing lanes $\mathcal{O}(\ell)$ of incoming lane $\ell$.
+  \item \emph{Non-incoming boundary exits:} Whenever an outgoing lane $k \in \mathcal{O}(\ell)$ is itself a controlled incoming lane of a downstream intersection, all partial-CV controllers read $\hat{q}_{\mathrm{eff},k}$ directly; for non-incoming boundary exits or uncontrolled connectors, Oracle evaluates ground-truth $h_k^\star + 0.35(h_k^\star+m_k^\star) + 0.025 o_{\mathrm{frac},k}^\star$, analytical conservation evaluates $\max(\hat{q}_{\mathrm{sw},k},\hat{q}_{\mathrm{cons},k}) + 0.35 m_k^{\mathrm{CV}}/p_{\mathrm{CV}} + 0.025\min(100, o_k^{\mathrm{CV}}/p_{\mathrm{CV}})$, and learned controllers scale predicted downstream occupancy to moving-demand units $0.35(\hat{o}_{\mathrm{down},\ell}/100)(\max(L_k,5)/5)$.
+  \item \emph{GP occupancy scale:} In SAGP, all arms use percentage occupancy in $[0,100]$. In the secondary GP sensitivity arms, Oracle-GP preserves legacy fractional occupancy $o_{\mathrm{down}} \in [0,1]$, whereas Cons-GP and learned GP use percentages in $[0,100]$.
+\end{itemize}
+
+\subsection{Optional Red-Gated Empirical-Bayes-Inspired Affine Calibration}
+While zero-shot \method\ ($B=0$) is our principal configuration, we also evaluate an optional regularized empirical-Bayes-inspired affine calibration layer (\textbf{Red-Gated EB}) when short passive target logs (15--60 rollout minutes across two target seeds) are available. For each mechanism $k \in \{h, m, o\}$, an affine adapter $\delta_{\mathrm{cal}}^{(k)} = \alpha_k \delta_{\mathrm{src}}^{(k)} + \beta_k$ shrinks toward the zero-shot identity $(1,0)$:
+\begin{equation}
+\begin{split}
+  (\alpha_k,\beta_k) &= \argmin_{\alpha \ge 0,\,\beta} \sum_{n=1}^{N} \bigl(\alpha\,\delta_{\mathrm{src},n}^{(k)} + \beta - r_n^{(k)}\bigr)^2\\
+  &\quad + \lambda_k\bigl((\alpha-1)^2 + \beta^2\bigr),
+\end{split}
+  \label{eq:eb_ridge}
+\end{equation}
+selecting $\lambda_k \in \{10^6, 10^4, 10^3, 300, 100, 30, 10, 3\}$ by two-fold seed-grouped out-of-fold (OOF) sandwiched MSE and retaining $(1,0)$ unless baseline OOF MSE is strictly positive and the best candidate achieves a strict OOF MSE reduction of at least 5\% relative to zero-shot (within a $10^{-12}$ relative floating-point tolerance). For the halted head, fitting and OOF admission scoring operate exclusively on active rows $\mathcal{R}_{\mathrm{act}}(\ell,t) = \ind\{\text{lane }\ell\text{ has no green link or }h_\ell^{\mathrm{CV}}(t)>0\}$ (covering red, yellow, and all-red epochs plus halted-CV lanes), falling back to $(1,0)$ if fewer than two seeds contain active rows; at deployment, any positive offset $\beta_h > 0$ is gated strictly onto $\mathcal{R}_{\mathrm{act}}(\ell,t)$ to prevent positive bias floors on drained green lanes. For the moving head under two adaptation seeds, each outer fold holds only one training seed so an inner two-fold halted CV cannot be formed; hence the fold-local residual capacity ceiling $\max(\underline{m}_\ell, C_\ell - \hat{h}_\ell^{\mathrm{OOF}})$ uses the maximally shrunk halted fit ($\lambda_{\max}=10^6$ when $\ge 2$ active rows exist in that fold, else identity) to score both candidates and the identity prior during $\lambda_m$ selection, followed by refitting $(\alpha_m,\beta_m)$ on clipped targets $r_n^{(m)} = \clip(y_n^{(m)}, \underline{m}_n, \max(\underline{m}_n, C_n - \hat{h}_{\mathrm{full},n})) - a_n^{(m)}$ once admitted. Algorithm~\ref{alg:cfcmt_lq} summarizes the pipeline.
+
+\begin{algorithm}[!t]
+\caption{\method: Zero-Shot Latent Lane-State Transfer and Control}
+\label{alg:cfcmt_lq}
+\KwIn{Passive source logs $\mathcal{D}_{\mathrm{src}}$ (16~h), penetration $p_{\mathrm{CV}}$, optional passive target logs $\mathcal{D}_{\mathrm{tgt}}$}
+\tcp{Stage 1: Offline Source Fitting (Zero Branching)}
+Compute domain-balanced weights across 6 source domains\;
+Fit deconfounded residual HGB heads $f_h(\mathbf{z}^{(h)})$, $f_m(\mathbf{z}^{(m)})$, $f_o(\mathbf{z}^{(o)})$ around anchors \eqref{eq:anchor_h}--\eqref{eq:anchor_o}\;
+\eIf{zero-shot deployment ($B=0$, primary)}{
+  Set $(\alpha_k,\beta_k) \leftarrow (1,0)$ for $k\in\{h,m,o\}$\;
+}{
+  Fit optional Red-Gated EB adapters \eqref{eq:eb_ridge} on $\mathcal{D}_{\mathrm{tgt}}$ with 5\% relative 2-fold seed OOF admission gate\;
+}
+\tcp{Stage 2: Online Closed-Loop Control ($\Delta t=10$\,s)}
+\For{each simulation second $t$}{
+  Update 1-Hz CV observer states $\hat{\lambda}_{\ell,\tau_w}, \hat{q}_{\mathrm{sw},\ell}, \hat{q}_{\mathrm{cons},\ell}$ via \eqref{eq:ema_arrival}--\eqref{eq:q_cons}\;
+  \If{$t \bmod \Delta t = 0$}{
+    Extract deconfounded parent vectors $(\mathbf{z}_\ell^{(h)},\mathbf{z}_\ell^{(m)},\mathbf{z}_\ell^{(o)})$ and anchors \eqref{eq:anchor_h}--\eqref{eq:anchor_o}\;
+    Apply joint sandwich projection \eqref{eq:proj_h}--\eqref{eq:proj_o} and compute $\hat{q}_{\mathrm{eff},\ell}$ via \eqref{eq:q_eff_hat}\;
+    \For{each intersection $i \in \mathcal{I}$}{
+      Select $a_i^\star = \argmax_{a\in\mathcal{A}_i} P_i(a;\hat{q})$ via \eqref{eq:mp_score} and dispatch to shared safe clearance executor\;
+    }
+  }
+}
+\end{algorithm}
+
+\subsection{Theoretical Properties}
+Complete proofs of Theorems~\ref{thm:sandwich}--\ref{thm:lyapunov} appear in Appendix~\ref{app:proofs}.
+
+\begin{theorem}[Conditional Joint Physical Feasibility and Error Non-Expansiveness]
+\label{thm:sandwich}
+For any raw mechanism predictions $(\tilde{h}_\ell,\tilde{m}_\ell,\tilde{o}_{\mathrm{down},\ell}) \in \R^3$, the coupled projection \eqref{eq:proj_h}--\eqref{eq:proj_o} satisfies:
+\begin{enumerate}
+  \item \emph{Observed-CV consistency:} $\hat{h}_\ell \ge \underline{h}_\ell \ge h_\ell^{\mathrm{CV}}$, $\hat{m}_\ell \ge \underline{m}_\ell = m_\ell^{\mathrm{CV}}$, and $\hat{o}_{\mathrm{down},\ell} \in [\underline{o}_{\mathrm{down},\ell}, 100]$.
+  \item \emph{Conditional joint storage feasibility:} Whenever observed lower bounds are storage-feasible ($\underline{h}_\ell + \underline{m}_\ell \le C_\ell$), the projected states strictly obey $\hat{h}_\ell + \hat{m}_\ell \le C_\ell$.
+  \item \emph{Error contraction:} Whenever the ground-truth state lies in the physical box ($\underline{h}_\ell \le h_\ell^\star$, $\underline{m}_\ell \le m_\ell^\star$, $h_\ell^\star + m_\ell^\star \le C_\ell$, $o_{\mathrm{down},\ell}^\star \in [\underline{o}_{\mathrm{down},\ell}, 100]$),
+  \begin{align}
+    |\hat{h}_\ell - h_\ell^\star| &\le |\tilde{h}_\ell - h_\ell^\star|,\nonumber\\
+    |\hat{o}_{\mathrm{down},\ell} - o_{\mathrm{down},\ell}^\star| &\le |\tilde{o}_{\mathrm{down},\ell} - o_{\mathrm{down},\ell}^\star|,\nonumber\\
+    |\hat{m}_\ell - m_\ell^\star| &\le \max\!\bigl(|\tilde{m}_\ell - m_\ell^\star|,\;|\hat{h}_\ell - h_\ell^\star|\bigr).
+    \label{eq:contraction}
+  \end{align}
+\end{enumerate}
+\end{theorem}
+
+Theorem~\ref{thm:sandwich} guarantees per-epoch state feasibility and estimation non-expansiveness under its stated conditions; it does not rule out downstream network gridlock. Theorem~\ref{thm:margin} links lane-level estimation error to single-step analytical phase decisions.
+
+\begin{theorem}[Effective-Demand Sensitivity, Action-Margin Preservation, and Score Regret]
+\label{thm:margin}
+For every lane $\ell$ with $L_\ell \ge L_{\mathrm{veh}} = 5.0$~m, the reconstructed demand $\hat{q}_{\mathrm{eff},\ell} = \tilde{q}_{\mathrm{eff}}(\hat{h}_\ell,\hat{m}_\ell)$ in \eqref{eq:q_eff_hat} satisfies
+\begin{equation}
+\begin{split}
+  |\hat{q}_{\mathrm{eff},\ell} - q_{\mathrm{eff},\ell}^\star| &\le 1.375\,|\hat{h}_\ell - h_\ell^\star| + 0.375\,|\hat{m}_\ell - m_\ell^\star|\\
+  &\quad + 0.025\,\delta_{\mathrm{occ},\ell},
+\end{split}
+  \label{eq:qeff_lip}
+\end{equation}
+where $\delta_{\mathrm{occ},\ell} = |\tilde{o}_{\mathrm{frac}}(h_\ell^\star,m_\ell^\star) - o_{\mathrm{frac},\ell}^\star| \ge 0$ vanishes whenever ground-truth occupancy matches the count-based proxy. Moreover, for any finite feasible phase set $\mathcal{A}_i$, any pair of real-valued phase score functions $S_i, \widehat{S}_i: \mathcal{A}_i \to \R$ with uniform discrepancy $\varepsilon_S = \max_{a \in \mathcal{A}_i}|\widehat{S}_i(a) - S_i(a)|$, and any $\tau$-approximate maximizer $\hat{a}_i \in \mathcal{A}_i$ satisfying $\widehat{S}_i(\hat{a}_i) \ge \max_{a \in \mathcal{A}_i}\widehat{S}_i(a) - \tau$ ($\tau \ge 0$, with $\tau=0$ for exact argmax and $\tau=\tau_{\mathrm{tie}}$ in our selector), let $a_i^\star \in \argmax_{a \in \mathcal{A}_i} S_i(a)$. Then:
+\begin{enumerate}
+  \item If $a_i^\star$ is unique with margin $\gamma_S = S_i(a_i^\star) - \max_{a \neq a_i^\star} S_i(a) > \tau$ and $\varepsilon_S < \tfrac{1}{2}(\gamma_S - \tau)$, then $\hat{a}_i = a_i^\star$ identically.
+  \item For all $\varepsilon_S, \tau \ge 0$, the single-step true score shortfall obeys
+  \begin{equation}
+    0 \le S_i(a_i^\star) - S_i(\hat{a}_i) \le 2\,\varepsilon_S + \tau.
+    \label{eq:pressure_regret}
+  \end{equation}
+\end{enumerate}
+\end{theorem}
+
+Instantiating Theorem~\ref{thm:margin} with $S_i(\cdot) = P_i(\cdot;q^\star(t))$ and $\widehat{S}_i(\cdot) = P_i(\cdot;\hat{q}(t))$ gives single-step action-margin preservation for our deployed MP selector \eqref{eq:mp_score} under worst-case pressure error $\varepsilon_i(t) = \max_{a \in \mathcal{A}_i}|P_i(a;\hat{q}(t)) - P_i(a;q^\star(t))|$. Next, we connect the deployed selector \eqref{eq:mp_score} rigorously to Varaiya's canonical point-queue Lyapunov drift~\cite{varaiya2013maxpressure}. Consider controlled lanes $\ell \in \mathcal{L} = \bigsqcup_{i \in \mathcal{I}}\mathcal{L}_{\mathrm{in}}(i)$ evolving under decoupled intersection action sets $\mathcal{A} = \prod_{i \in \mathcal{I}}\mathcal{A}_i$ via
+\begin{equation}
+  x_\ell(t+1) = x_\ell(t) - d_\ell(t) + A_\ell(t) + \sum_{k \in \mathcal{L}} r_{k\ell}\,d_k(t),
+  \label{eq:queue_dyn}
+\end{equation}
+where $d_k(t) = \min(x_k(t), s_k(a(t)))$, each lane $\ell \in \mathcal{L}_{\mathrm{in}}(i)$ has local saturation service $s_\ell(a) = s_\ell(a_i)\ind\{\ell \in \mathcal{G}_i(a_i)\} \in [0, s_{\max}]$ (vanishing when unserved), fixed routing fractions satisfy $r_{k\ell} \in [0,1]$ and $\sum_\ell r_{k\ell} \le 1$, initial state satisfies $\E[V(x(0))] < \infty$ for $V(x) = \tfrac{1}{2}\sum_{\ell \in \mathcal{L}} x_\ell^2$, and exogenous arrivals satisfy conditional mean and second-moment bounds $\E[A(t) \mid x(t)] = \lambda$ and $\E[A_\ell(t)^2 \mid x(t)] \le M_A < \infty$ (e.g., i.i.d.\ arrivals). Let $W_i(a_i;x) = \sum_{\ell \in \mathcal{G}_i(a_i)} s_\ell(a_i)\bigl(x_\ell - \sum_k r_{\ell k} x_k\bigr)$ denote true routing- and rate-weighted network pressure. For any positive alignment scale $\kappa > 0$ (e.g., $\kappa = s_{\mathrm{sat}}/1.35$), decompose the discrepancy between $W_i$ and the deployed effective-demand pressure $\kappa P_i(\cdot;\hat{q}(t))$ as
+\begin{equation}
+  \max_{a_i \in \mathcal{A}_i}\bigl|W_i(a_i;x(t)) - \kappa P_i(a_i;\hat{q}(t))\bigr| \le \kappa\,\varepsilon_i(t) + \delta_i^{\mathrm{law}}(t),
+  \label{eq:law_decomp}
+\end{equation}
+where $\delta_i^{\mathrm{law}}(t) = \max_{a_i \in \mathcal{A}_i}|W_i(a_i;x(t)) - \kappa P_i(a_i;q^\star(t))|$ isolates the deterministic surrogate-law mismatch between unweighted effective-demand pressure \eqref{eq:mp_score} and weighted Varaiya pressure ($\delta_i^{\mathrm{law}}(t) \equiv 0$ in the homogeneous-rate, uniform-exit point-queue special case where every lane shares $s_\ell = s_{\mathrm{sat}}$, each $\ell \in \mathcal{L}$ maps to a fixed outgoing set $\mathcal{O}(\ell)$ with uniform fixed routing $r_{\ell k} = |\mathcal{O}(\ell)|^{-1}\ind\{k \in \mathcal{O}(\ell)\cap\mathcal{L}\}$ coinciding with the deployed inlet-pooled downstream average and zero downstream demand on exits outside $\mathcal{L}$, and $q_{\mathrm{eff},\ell}^\star = 1.35 x_\ell$).
+
+\begin{theorem}[Practical Point-Queue Lyapunov Drift Bound for Deployed MP]
+\label{thm:lyapunov}
+Under \eqref{eq:queue_dyn} and the conditional arrival assumptions above, suppose $\lambda$ lies strictly inside the stability region with slack $\eta > 0$ (i.e., there exists a stationary phase policy $\pi^\star$ on $\mathcal{A}$ such that $\lambda_\ell + \sum_k r_{k\ell}\bar{s}_k^{\pi^\star} - \bar{s}_\ell^{\pi^\star} \le -\eta$ for all $\ell \in \mathcal{L}$). Under any $\tau_{\mathrm{tie}}$-approximate maximizer $\hat{a}_i(t)$ of $P_i(\cdot;\hat{q}(t))$ ($\tau_{\mathrm{tie}} \ge 0$), the conditional Lyapunov drift satisfies
+\begin{equation}
+\begin{split}
+  \E\bigl[V(x(t+1)) - V(x(t)) \mid x(t)\bigr] &\le B - \eta\|x(t)\|_1\\
+  &\quad + 2\,\E\bigl[\Xi(t) \mid x(t)\bigr],
+\end{split}
+  \label{eq:lyap_drift}
+\end{equation}
+where $\Xi(t) = \sum_{i \in \mathcal{I}}\bigl(\kappa\,\varepsilon_i(t) + \delta_i^{\mathrm{law}}(t) + \tfrac{1}{2}\kappa\tau_{\mathrm{tie}}\bigr)$ and $B = \sum_{\ell \in \mathcal{L}} \bigl[M_A + (1+\sum_k r_{k\ell})^2 s_{\max}^2\bigr] + \tfrac{1}{4}|\mathcal{L}|s_{\max}^2 < \infty$. Consequently, whenever $\sup_t \E[\Xi(t)] \le \bar{\Xi} < \infty$, the time-averaged expected total queue obeys
+\begin{equation}
+  \limsup_{T\to\infty}\frac{1}{T}\sum_{t=0}^{T-1}\E\bigl[\|x(t)\|_1\bigr] \le \frac{B + 2\bar{\Xi}}{\eta}.
+  \label{eq:queue_bound}
+\end{equation}
+\end{theorem}
+
+\begin{remark}[Operational Scope and Finite-Storage Caveat]
+\label{rem:scope}
+Theorem~\ref{thm:lyapunov} explicitly separates partial-CV estimation error $\kappa\,\varepsilon_i(t)$ (reduced by \method\ across all three target cities) from surrogate-law mismatch $\delta_i^{\mathrm{law}}(t)$ under the point-queue abstraction~\eqref{eq:queue_dyn}. On real microscopic networks with finite link storage (such as short-block arterials), downstream spillback can still induce nonlinear lockouts when queues reach storage capacity; accordingly, Theorem~\ref{thm:lyapunov} is a practical drift bound under its stated assumptions rather than an unconditional no-gridlock guarantee.
+\end{remark}
+
+% ================================================================
+% V. EXPERIMENTAL EVALUATION
+% ================================================================
+\section{Experimental Evaluation}
+\label{sec:experiments}
+
+\subsection{Multi-City Benchmark, Pre-Registered Protocol, and Baselines}
+All microscopic simulations execute in SUMO~1.22.0~\cite{lopez2018microscopic} over a 3,600-s horizon ($\Delta t=10$~s, 60-s warmup, automatic vehicle teleporting disabled). Public networks from RESCO, LibSignal, and CityFlow~\cite{ault2021reinforcement,mei2024libsignal,zhang2019cityflow} are paired with two real-world Salt Lake City weekday evening-peak corridors (17:00--18:00, calibrated from 65 Q1~2023 detector weekdays). Table~\ref{tab:setup} summarizes the disjoint data partitions and benchmark scale.
+
+\begin{table}[!t]
+\centering
+\caption{Simulation Protocol, Disjoint Seed Partitions, and Multi-City Benchmark}
+\label{tab:setup}
+\footnotesize
+\begin{tabular}{@{}l>{\raggedright\arraybackslash}p{0.60\columnwidth}@{}}
+\toprule
+Specification & Configuration\\
+\midrule
+Simulator & SUMO 1.22.0, 3,600-s horizon, $\Delta t=10$~s, 0 teleports\\
+Sensing & Default $p_{\mathrm{CV}}=10\%$ (nested sweep: $5\%,10\%,20\%,50\%,100\%$)\\
+Source training & 16 passive 1-h rollouts (6 domains, 8 scenarios, 2 source seeds; 560,028 lane-epoch rows; 0 prefix branches)\\
+Target cities & 1) Los Angeles $1\times 4$ Arterial (4 signals, $K_i\in\{2,4\}$, 46 lanes)\\
+(6 scenarios) & 2) Jinan $3\times 4$ Grid (12 signals, $K_i=8$, 144 lanes, 3 regimes)\\
+ & 3) Salt Lake Dual Corridors (4 signals, $K_i=8$, 52 lanes, 2 cor.)\\
+Main panel & 20 held-out test seeds/city (Cohort A: 1--10; Cohort B: 11--20); 2,880 evaluation cells across 25 policies\\
+Robustness & Exp.\ C: 3 independent 2-seed adaptation draws (720 cells)\\
+ & Exp.\ D: 5 nested $p_{\mathrm{CV}}$ levels on Cohort A (2,400 rows; 1,920 new)\\
+Total cells & 5,520 distinct (scenario, seed, policy, draw, $p_{\mathrm{CV}}$) cells (5,400 non-frozen + 120 frozen DRL; 6,000 logged records)\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The source bank spans six domains on two disjoint source seeds: Hangzhou $4\times 4$ grid (135,936 rows), Hangzhou heterogeneous peak (135,936), Atlanta $1\times 5$ arterial (23,364), Cologne networks (19,116), Ingolstadt network (41,772), and synthetic RESCO grid and arterial scenarios (203,904). Two separate development seeds were reserved strictly for pre-confirmation design, and two separate adaptation seeds (plus three disjoint two-seed draws in Experiment~C) served optional few-shot calibration. Held-out confirmation covers 20 unseen test seeds per city split into two pre-registered halves: \textbf{Cohort~A} (10 legacy benchmark seeds matching the exact 60 cells of our frozen sensor-matched DRL baselines) and \textbf{Cohort~B} (10 disjoint unseen replication seeds). Across all 6,000 logged records—5,520 distinct (scenario, seed, policy, adaptation draw, $p_{\mathrm{CV}}$) evaluation cells after deduplicating the shared 480 records at $p_{\mathrm{CV}}=10\%$ in Experiment~D (comprising 5,400 non-frozen cells plus 120 frozen DRL cells, with full-state Oracle-MP repeating identically across the five penetration levels of Experiment~D)—zero automatic vehicle teleports occurred.
+
+We evaluate 25 controllers across five families: (1) full-observation ceilings (\textbf{Oracle-MP/GP/SAGP}); (2) analytical partial-CV physics rules (\textbf{Cons-MP/GP/SAGP} and \textbf{MaxRed-Cons-GP}); (3) sensor-matched decentralized phase-competition Double-DQN baselines~\cite{vanhasselt2016double,zheng2019frap,chen2020thousandlights} on Cohort~A (\textbf{MPLight-CV 16 ep.} from scratch and \textbf{Trans-MPLight-CV 2 ep.} fine-tuned from a 10-episode multi-city policy); (4) architecture-matched ablations (\textbf{Dense-LQ} with all 53 features, \textbf{Deconf-Dense-LQ} with 48 deconfounded features, \textbf{Source-Placebo} with within-domain residual permutation, and \textbf{Target-Only FS-30m} with zero source data, each under MP and SAGP); and (5) the proposed \textbf{\method} family (primary zero-shot MP plus GP/SAGP and optional FS-30m/FS-60m EB variants).
+
+We evaluate four closed-loop metrics: mean waiting time (s), system vehicle-hours (veh-h over 60--3,600~s), trip completion ratio (\%) with Los Angeles arterial collapse defined strictly as completion $<50\%$, and total collision incidents. Following our pre-registered plan, three-city equal-weight differences pair every scenario--seed run and average scenarios within each city; confirmatory $p$-values use paired block sign-flip tests (100,000 Monte Carlo draws for 40 sign units in Family~1; exact $2^{20}$ enumeration for 20 sign units in Family~2, Family~3, Cohort~A, and Cohort~B) with step-down Holm correction~\cite{holm1979simple} and 10,000-draw paired block-bootstrap 95\% confidence intervals (CIs).
+
+\subsection{Offline Latent Lane-State Estimation Accuracy}
+Table~\ref{tab:offline_rmse} reports offline estimation RMSE at $p_{\mathrm{CV}}=10\%$ on the held-out second half ($t \ge 1{,}860$~s) of the passive target adaptation rollouts across all three unseen cities.
+
+\begin{table}[!t]
+\centering
+\caption{Offline Holdout State Estimation RMSE Across Three Unseen Target Cities at $p_{\mathrm{CV}}=10\%$}
+\label{tab:offline_rmse}
+\footnotesize
+\setlength{\tabcolsep}{3.0pt}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+ & \multicolumn{2}{c}{Los Angeles} & \multicolumn{2}{c}{Jinan} & \multicolumn{2}{c}{Salt Lake City}\\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(lr){6-7}
+Estimator & $q_{\mathrm{eff}}$ & $o_{\mathrm{down}}$(\%) & $q_{\mathrm{eff}}$ & $o_{\mathrm{down}}$(\%) & $q_{\mathrm{eff}}$ & $o_{\mathrm{down}}$(\%)\\
+\midrule
+Cons-GP Physics & 4.63 & 6.94 & 4.83 & 3.12 & 5.34 & 8.76\\
+Physics Anchor & 4.11 & 9.28 & 5.21 & 2.76 & 6.90 & 8.60\\
+Source-Placebo ($B{=}0$) & 4.03 & 9.22 & 5.10 & 2.75 & 6.31 & 8.59\\
+Dense-LQ (53 feat.) & \textbf{3.53} & 4.36 & 4.13 & 2.40 & 2.93 & 4.24\\
+Deconf-Dense (48 feat.) & 3.58 & 4.73 & 4.11 & \textbf{2.31} & 2.68 & 4.65\\
+\textbf{\method\ ($B{=}0$, Zero-Shot)} & 3.56 & 4.38 & \textbf{4.08} & 2.32 & 2.78 & 5.51\\
+\method\ (FS-60m, EB) & 3.56 & 4.38 & \textbf{4.08} & 2.32 & \textbf{2.49} & 4.95\\
+Target-Only (FS-30m) & 3.57 & \textbf{4.23} & 4.30 & 2.31 & 3.01 & \textbf{3.52}\\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+Zero-shot \method\ lowers both $q_{\mathrm{eff}}$ RMSE and downstream occupancy RMSE relative to analytical Cons-GP on all three target cities: Los Angeles ($4.63 \to 3.56$ veh-eq; $6.94\% \to 4.38\%$), Jinan ($4.83 \to 4.08$; $3.12\% \to 2.32\%$), and Salt Lake City ($5.34 \to 2.78$; $8.76\% \to 5.51\%$). Under the 5\% OOF admission gate, FS-60m preserves the exact zero-shot prior in Los Angeles and Jinan while reducing Salt Lake $q_{\mathrm{eff}}$ RMSE to $2.49$ veh-eq. Notably, Dense-LQ and Target-Only achieve strong offline teacher-forced RMSE in Los Angeles ($3.53$ and $3.57$), yet suffer 95\%--100\% closed-loop collapse once deployed—showing that offline error alone fails to detect closed-loop extrapolation instability.
+
+\subsection{Main 20-Seed Closed-Loop Results and Statistical Inference}
+Table~\ref{tab:main_results} summarizes all 25 controllers across the 2,880-cell primary 10\% CV confirmation matrix, and Fig.~\ref{fig:seed_distributions} displays all 20 held-out seeds per city.
+
+\begin{table*}[!t]
+\centering
+\caption{Held-Out Closed-Loop Performance Across Three Target Cities at $p_{\mathrm{CV}}=10\%$ (20 Seeds, 2,880 Main-Panel Cells)}
+\label{tab:main_results}
+\footnotesize
+\setlength{\tabcolsep}{4.0pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}llrrrrrrrr@{}}
+\toprule
+ & & \multicolumn{4}{c}{City-wise mean waiting time (s) $\downarrow$ \& LA collapse rate} & \multicolumn{3}{c}{Three-city equal-weight composite} & Safety\\
+\cmidrule(lr){3-6}\cmidrule(lr){7-9}\cmidrule(lr){10-10}
+Category & Controller & Los Angeles & LA Col.\ ($<50\%$) & Jinan (3 reg.) & Salt Lake (2 cor.) & Waiting (s) $\downarrow$ & Veh-hours $\downarrow$ & Compl.\ (\%) $\uparrow$ & Collisions\\
+\midrule
+Full-Obs. & Oracle-MP (Full Obs.) & 197.66 & 0/20 (0\%) & 92.95 & 17.74 & 102.78 & 424.04 & 91.88 & 8\\
+Reference & Oracle-GP (Full Obs.) & 200.05 & 0/20 (0\%) & 90.71 & 29.12 & 106.63 & 424.66 & 91.79 & 6\\
+Ceilings & Oracle-SAGP (Full Obs.) & 213.62 & 1/20 (5\%) & 92.03 & 16.22 & 107.29 & 425.20 & 91.47 & 6\\
+\midrule
+Analytical & Cons-SAGP & 353.70 & 2/20 (10\%) & 139.65 & 26.12 & 173.16 & 499.14 & 85.64 & 4\\
+Partial-CV & MaxRed-Cons-GP & 373.29 & 2/20 (10\%) & 141.01 & 26.79 & 180.36 & 505.07 & 85.44 & 2\\
+Physics & Cons-GP & 387.27 & 2/20 (10\%) & 141.82 & 26.79 & 185.29 & 508.72 & 85.17 & 0\\
+($10\%$ CV) & Cons-MP & 413.78 & 3/20 (15\%) & 139.08 & 27.91 & 193.59 & 508.00 & 85.06 & 2\\
+\midrule
+DRL (Cohort A, & MPLight-CV (16 ep.) & 445.29 & 3/10 (30\%) & 135.06 & 29.90 & 203.41 & 531.85 & 82.68 & 2\\
+10 seeds) & Trans-MPLight-CV (2 ep.) & 567.47 & 4/10 (40\%) & 150.51 & 26.04 & 248.01 & 560.63 & 78.71 & 1\\
+\midrule
+Architecture- & Deconf-Dense-LQ (SAGP) & 377.76 & 2/20 (10\%) & 127.90 & 26.66 & 177.44 & 506.24 & 85.20 & 2\\
+Matched & Deconf-Dense-LQ (MP) & 441.02 & 4/20 (20\%) & 128.83 & 23.88 & 197.91 & 516.67 & 83.75 & 5\\
+Ablations & Source-Placebo (SAGP) & 428.58 & 4/20 (20\%) & 143.31 & 28.24 & 200.04 & 518.89 & 84.17 & 2\\
+($10\%$ CV) & Source-Placebo (MP) & 430.66 & 4/20 (20\%) & 141.66 & 29.71 & 200.67 & 516.50 & 84.16 & 4\\
+ & Dense-LQ (SAGP, 53 feat.) & 566.23 & 19/20 (95\%) & 127.47 & 25.05 & 239.59 & 541.32 & 77.05 & 5\\
+ & Dense-LQ (MP, 53 feat.) & 628.39 & 19/20 (95\%) & 129.09 & 24.81 & 260.76 & 553.65 & 76.07 & 1\\
+ & Target-Only (FS-30m, MP) & 1018.75 & 20/20 (100\%) & 140.52 & 26.20 & 395.16 & 626.16 & 71.54 & 0\\
+ & Target-Only (FS-30m, SAGP) & 1036.08 & 20/20 (100\%) & 139.56 & 28.61 & 401.42 & 628.75 & 71.16 & 0\\
+\midrule
+Proposed & \textbf{\method\ (Zero-Shot, MP) [Primary]} & \textbf{329.36} & \textbf{1/20 (5\%)} & 124.84 & 24.23 & 159.48 & 490.62 & 86.79 & 3\\
+\method\ & \method\ (FS-60m, MP) & \textbf{329.36} & \textbf{1/20 (5\%)} & 124.84 & \textbf{23.78} & \textbf{159.33} & \textbf{490.46} & \textbf{86.81} & 3\\
+Family & \method\ (FS-30m, MP) & \textbf{329.36} & \textbf{1/20 (5\%)} & 126.08 & 24.62 & 160.02 & 491.44 & 86.81 & 3\\
+($10\%$ CV) & \method\ (Zero-Shot, GP) & 351.23 & 2/20 (10\%) & 123.94 & 36.20 & 170.46 & 497.43 & 85.80 & 5\\
+ & \method\ (FS-30m, GP) & 351.23 & 2/20 (10\%) & 123.91 & 38.65 & 171.26 & 498.79 & 85.73 & 5\\
+ & \method\ (FS-30m, SAGP) & 370.53 & 3/20 (15\%) & 124.26 & 24.23 & 173.01 & 496.09 & 85.55 & 4\\
+ & \method\ (FS-60m, SAGP) & 370.53 & 3/20 (15\%) & \textbf{123.71} & 24.87 & 173.04 & 496.15 & 85.56 & 5\\
+ & \method\ (Zero-Shot, SAGP) & 370.53 & 3/20 (15\%) & \textbf{123.71} & 24.99 & 173.08 & 496.15 & 85.54 & 4\\
+\bottomrule
+\end{tabular}%
+}
+\vspace{3pt}
+\begin{minipage}{\textwidth}\footnotesize
+Note: Each non-DRL controller summarizes 120 held-out 1-h runs across 20 seeds (20 Los Angeles, 60 Jinan, 40 Salt Lake); frozen DRL rows summarize 60 runs on Cohort~A (10 seeds). LA Col.\ counts seeds with trip completion $<50\%$. Bold highlights the strict unrounded best non-oracle time, collapse-rate, and completion values per column (excluding collisions; FS-60m MP leads completion at $86.811\%$ vs.\ $86.810\%$ for FS-30m MP). Zero vehicle teleports occurred across all 2,880 cells.
+\end{minipage}
+\end{table*}
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=\textwidth]{fig4_seed_distributions.pdf}
+\caption{Seed-level mean waiting time distributions across 20 held-out seeds per city at $p_{\mathrm{CV}}=10\%$ (10 Cohort~A seeds for frozen MPLight-CV). Shaded bars show city means, vertical ticks mark seed medians, circles denote Cohort~A seeds, triangles denote Cohort~B seeds, and red markers highlight Los Angeles collapses (trip completion $<50\%$, spanning 486.6--2,219.1~s). Right-hand columns report LA collapse counts and Jinan/Salt Lake means.}
+\label{fig:seed_distributions}
+\end{figure*}
+
+\textit{1) Zero-shot closed-loop performance:} Among all zero-shot non-oracle controllers, primary \textbf{\method\ (Zero-Shot, MP)} attains the lowest three-city waiting time (\textbf{159.48~s}), lowest vehicle-hours (\textbf{490.62~veh-h}), highest completion rate (\textbf{86.79\%}), and lowest observed zero-shot non-oracle Los Angeles collapse rate (\textbf{1/20 = 5\%}, tied with its two few-shot MP variants and Oracle-SAGP, versus 10\%--100\% across all non-\method\ partial-CV comparators), with 3 collisions across 120 runs. Its 60-min adapted sibling \method\ (FS-60m, MP) edges pooled waiting slightly to 159.33~s solely via a 0.45-s refinement in Salt Lake City. Relative to analytical physics, zero-shot \method\ (MP) lowers three-city waiting by 34.12~s versus Cons-MP, 25.82~s versus Cons-GP, 20.89~s versus MaxRed-Cons-GP, and 13.68~s versus Cons-SAGP, while outperforming both DRL baselines on Cohort~A (179.26~s versus 203.41~s and 248.01~s). On Salt Lake City (24.23~s), zero-shot \method\ (MP) beats every analytical, DRL, placebo, and target-only baseline, with no significant difference versus Deconf-Dense-LQ (23.88~s, $+0.35$~s, exploratory Holm $p=0.686$).
+
+\begin{table*}[!t]
+\centering
+\caption{Pre-Registered Confirmatory Statistical Inference (Families 1--3), Disjoint Replication Cohort~B, and Exploratory Wilcoxon Checks}
+\label{tab:stats_complete}
+\footnotesize
+\setlength{\tabcolsep}{3.6pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}llrrrrrrr@{}}
+\toprule
+ & & \multicolumn{3}{c}{$\Delta$ Waiting time (s)} & \multicolumn{3}{c}{$\Delta$ System veh-hours} & \\
+\cmidrule(lr){3-5}\cmidrule(lr){6-8}
+Tier & Comparison (Candidate $-$ Baseline) & Mean & 95\% CI & Holm $p$ & Mean & 95\% CI & Holm $p$ & Status / Expl.\ Wilcox.\\
+\midrule
+\multicolumn{9}{@{}l}{\textit{A. Confirmatory Family 1: Three-City Equal-Weight Arithmetic Mean ($n=20$ seeds, 100k MC block sign-flip)}}\\
+Fam.\ 1 & \method\ ($B{=}0$, MP) vs.\ Cons-GP & $-25.82$ & $[-77.65,\,+21.30]$ & $1.0000$ & $-18.10$ & $[-39.81,\,+3.67]$ & $0.5703$ & Wilcox.\ $p=\mathbf{0.0219}$\\
+ & \method\ ($B{=}0$, MP) vs.\ MaxRed-Cons-GP & $-20.89$ & $[-68.59,\,+25.06]$ & $1.0000$ & $-14.45$ & $[-35.73,\,+7.84]$ & $0.5703$ & Wilcox.\ $p=\mathbf{0.0219}$\\
+ & \method\ ($B{=}0$, MP) vs.\ Cons-MP & $-34.12$ & $[-94.96,\,+23.48]$ & $1.0000$ & $-17.38$ & $[-43.05,\,+7.37]$ & $0.5703$ & Wilcox.\ $p=0.1087$\\
+ & \method\ ($B{=}0$, MP) vs.\ Cons-SAGP & $-13.68$ & $[-59.45,\,+31.03]$ & $1.0000$ & $-8.53$ & $[-31.69,\,+15.15]$ & $0.5703$ & Wilcox.\ $p=0.1517$\\
+ & \method\ ($B{=}0$, MP) vs.\ Dense-LQ (MP) & $\mathbf{-101.29}$ & $[-131.68,\,-61.45]$ & $\mathbf{0.0010}$ & $\mathbf{-63.04}$ & $[-81.34,\,-41.14]$ & $\mathbf{0.0006}$ & Wilcox.\ $p=\mathbf{0.0041}$\\
+ & \method\ ($B{=}0$, MP) vs.\ Deconf-Dense (MP) & $-38.44$ & $[-90.41,\,+14.47]$ & $1.0000$ & $-26.06$ & $[-51.89,\,+0.25]$ & $0.4054$ & Wilcox.\ $p=\mathbf{0.0377}$\\
+ & \method\ ($B{=}0$, MP) vs.\ Target-Only (MP) & $\mathbf{-235.68}$ & $[-316.00,\,-154.08]$ & $\mathbf{<0.0001}$ & $\mathbf{-135.54}$ & $[-167.65,\,-100.86]$ & $\mathbf{<0.0001}$ & Wilcox.\ $p=\mathbf{0.0008}$\\
+ & \method\ ($B{=}0$, MP) vs.\ Source-Placebo (MP) & $-41.20$ & $[-101.28,\,+13.62]$ & $0.9605$ & $-25.88$ & $[-53.84,\,+0.24]$ & $0.4054$ & Wilcox.\ $p=0.1517$\\
+\midrule
+\multicolumn{9}{@{}l}{\textit{B. Confirmatory Family 2: Frozen Sensor-Matched DRL Benchmark (Cohort~A, $n=10$ seeds, exact $2^{20}$ sign-flip)}}\\
+Fam.\ 2 & \method\ ($B{=}0$, MP) vs.\ MPLight-CV (16 ep.) & $-24.16$ & $[-74.29,\,+27.10]$ & $0.7737$ & $-25.90$ & $[-51.97,\,-3.36]$ & $0.1327$ & 8/10 3-city wins\\
+ & \method\ (FS-60m, SAGP) vs.\ MPLight-CV (16 ep.) & $-5.95$ & $[-46.67,\,+44.66]$ & $0.8057$ & $-18.68$ & $[-41.66,\,+4.33]$ & $0.1583$ & 6/10 3-city wins\\
+\midrule
+\multicolumn{9}{@{}l}{\textit{C. Confirmatory Family 3: Los Angeles Superiority \& $+5.0\,$s Non-Inferiority ($n=20$ LA seeds, exact $2^{20}$ sign-flip)}}\\
+Fam.\ 3 & LA: \method\ ($B{=}0$, MP) vs.\ Cons-GP & $-57.91$ & $[-213.68,\,+83.82]$ & $1.0000$ & $-28.48$ & $[-93.62,\,+36.85]$ & $1.0000$ & Sup.-only (NS)\\
+ & LA: \method\ ($B{=}0$, MP) vs.\ Cons-MP & $-84.42$ & $[-267.30,\,+88.03]$ & $1.0000$ & $-29.01$ & $[-106.52,\,+45.47]$ & $1.0000$ & NI $+5.0\,$s: \textbf{FAIL}\\
+ & LA: \method\ ($B{=}0$, MP) vs.\ Deconf-Dense (MP) & $-111.66$ & $[-267.56,\,+46.92]$ & $1.0000$ & $-72.97$ & $[-150.90,\,+6.36]$ & $0.5247$ & Sup.-only (NS)\\
+ & LA: \method\ ($B{=}0$, MP) vs.\ Source-Placebo (MP) & $-101.30$ & $[-281.89,\,+63.12]$ & $1.0000$ & $-48.24$ & $[-132.49,\,+30.18]$ & $1.0000$ & NI $+5.0\,$s: \textbf{FAIL}\\
+ & LA: \method\ ($B{=}0$, MP) vs.\ Cons-SAGP & $-24.35$ & $[-161.52,\,+109.27]$ & $1.0000$ & $-4.54$ & $[-74.86,\,+66.51]$ & $1.0000$ & NI $+5.0\,$s: \textbf{FAIL}\\
+ & LA: \method\ (FS-60m, SAGP) vs.\ Cons-SAGP & $+16.83$ & $[-83.23,\,+120.26]$ & $1.0000$ & $+11.91$ & $[-41.88,\,+60.80]$ & $1.0000$ & NI $+5.0\,$s: \textbf{FAIL}\\
+\midrule
+\multicolumn{9}{@{}l}{\textit{D. Pre-Registered Replication on Disjoint Seed Cohort~B (Seeds 11--20, $n=10$, exact $2^{20}$ sign-flip; 0/10 LA collapses for $B{=}0$ MP)}}\\
+Coh.\ B & \method\ ($B{=}0$, MP) vs.\ Cons-GP & $\mathbf{-10.83}$ & $[-16.22,\,-5.77]$ & $\mathbf{0.0033}$ & $-13.58$ & $[-24.11,\,-3.79]$ & $0.1265$ & Wait sig.\ (6/8)\\
+ & \method\ ($B{=}0$, MP) vs.\ MaxRed-Cons-GP & $\mathbf{-9.10}$ & $[-13.07,\,-5.51]$ & $\mathbf{0.0016}$ & $-10.14$ & $[-19.54,\,-1.63]$ & $0.1996$ & Wait sig.\\
+ & \method\ ($B{=}0$, MP) vs.\ Cons-MP & $\mathbf{-6.77}$ & $[-11.03,\,-3.01]$ & $\mathbf{0.0097}$ & $-8.80$ & $[-16.87,\,-1.57]$ & $0.1996$ & Wait sig.\\
+ & \method\ ($B{=}0$, MP) vs.\ Cons-SAGP & $-27.57$ & $[-73.40,\,-2.18]$ & $0.0520$ & $-18.86$ & $[-46.47,\,-1.10]$ & $0.1996$ & Borderline\\
+ & \method\ ($B{=}0$, MP) vs.\ Dense-LQ (MP) & $\mathbf{-115.01}$ & $[-147.01,\,-87.15]$ & $\mathbf{0.0015}$ & $\mathbf{-71.77}$ & $[-91.30,\,-53.17]$ & $\mathbf{0.0009}$ & Both sig.\\
+ & \method\ ($B{=}0$, MP) vs.\ Deconf-Dense (MP) & $\mathbf{-35.48}$ & $[-84.53,\,-7.15]$ & $\mathbf{0.0203}$ & $-27.23$ & $[-52.58,\,-9.32]$ & $0.0501$ & Wait sig.\\
+ & \method\ ($B{=}0$, MP) vs.\ Target-Only (MP) & $\mathbf{-278.27}$ & $[-375.74,\,-186.23]$ & $\mathbf{0.0003}$ & $\mathbf{-157.58}$ & $[-197.05,\,-118.93]$ & $\mathbf{<0.0001}$ & Both sig.\\
+ & \method\ ($B{=}0$, MP) vs.\ Source-Placebo (MP) & $-50.88$ & $[-133.64,\,-0.09]$ & $0.1171$ & $-32.71$ & $[-76.64,\,-1.12]$ & $0.1996$ & CI $<0$, NS\\
+\bottomrule
+\end{tabular}%
+}
+\vspace{3pt}
+\begin{minipage}{\textwidth}\footnotesize
+Note: Negative differences favor the candidate. Panels A--C report all pre-registered confirmatory tests; Panel~D reports the disjoint replication Cohort~B. On legacy Cohort~A (seeds 1--10, containing \method\ $B{=}0$ MP's sole LA collapse), 0/8 waiting-time and 1/8 vehicle-hour comparisons (Target-Only, $-113.51$~veh-h, Holm $p=0.0314$) cleared $p<0.05$. Rightmost column in Panel~A lists complementary \emph{exploratory} 20-seed paired-index Wilcoxon signed-rank $p$-values~\cite{wilcoxon1945individual} Holm-adjusted across 8 pairs (5/8 significant); exploratory per-city 20-seed Holm sign-flip tests clear $p<0.05$ on 8/8 pairs in Jinan ($p=1.53\times 10^{-5}$), 6/8 in Salt Lake City ($p=1.53\times 10^{-5}$--$0.0268$), and 2/8 in Los Angeles (Dense-LQ $p=0.0012$, Target-Only $p=0.0003$).
+\end{minipage}
+\end{table*}
+
+\textit{2) Complete confirmatory hierarchy and supporting analyses:} Table~\ref{tab:stats_complete} reports every pre-registered confirmatory comparison alongside disjoint replication and exploratory checks. In Family~1 ($n=20$), zero-shot \method\ (MP) clears Holm $p<0.05$ on \textbf{2/8} comparators on both waiting time and vehicle-hours (Dense-LQ $p=0.0010$/$0.0006$ and Target-Only $p<0.0001$), while the remaining six show favorable means ($-13.68$ to $-41.20$~s) with wide CIs crossing zero. In Family~2 ($n=10$), neither arm clears Holm $p<0.05$ against MPLight-CV (16 ep.), though zero-shot MP saves $-25.90$~veh-h (95\% CI $[-51.97, -3.36]$, Holm $p=0.1327$, 8/10 three-city wins). In Family~3 (Los Angeles, $n=20$), all 6 superiority tests yield Holm $p=1.0000$ and all 4 $+5.0$-s non-inferiority checks \textbf{fail} (upper 95\% CIs $+63.12$ to $+120.26$~s).
+
+Fig.~\ref{fig:seed_distributions}(a) explains why: Los Angeles exhibits a heavy-tailed bistable regime in which non-collapsing runs cluster near $230$--$350$~s while arterial collapses jump to $486.6$--$2{,}219.1$~s. Zero-shot \method\ (MP) collapsed once (Cohort~A seed~1, 1,217.2~s, a $+290.6$~s paired three-city outlier against Cons-GP), inflating arithmetic-mean bootstrap CIs to $\pm 150$~s on $n=20$. Two complementary analyses illuminate performance outside that outlier: (i) in the pre-registered disjoint replication \textbf{Cohort~B} (seeds 11--20, 0/10 LA collapses for zero-shot MP), \method\ attains 139.69~s three-city waiting and clears Holm $p<0.05$ on \textbf{6/8} waiting comparisons (Table~\ref{tab:stats_complete}D, Fig.~\ref{fig:ablation_ladder}(b)); and (ii) exploratory per-city 20-seed Holm tests are significant on \textbf{8/8} pairs in Jinan (20/20 unanimous seed wins, all $p=1.53\times 10^{-5}$) and \textbf{6/8} in Salt Lake City, while an exploratory 20-seed paired-index Wilcoxon signed-rank test~\cite{wilcoxon1945individual}—pairing the $j$-th Los Angeles--Jinan seed (three Jinan regimes averaged) with the $j$-th Salt Lake seed (two corridors averaged) under equal city weights, noting its paired-difference symmetry assumption—clears Holm $p<0.05$ on \textbf{5/8} pairs.
+
+\subsection{Sequential Ablation: Geometry Deconfounding vs.\ Causal Factoring}
+Holding source trajectories (16~h), physical anchors, joint sandwich projection, tree capacity, and analytical Max-Pressure fixed, Fig.~\ref{fig:ablation_ladder}(a) sequentially evaluates the two structural changes across all 20 held-out seeds:
+\begin{enumerate}
+  \item \textbf{Static-geometry deconfounding:} Excluding the five raw static-geometry columns transitions Dense-LQ (53 features) to Deconf-Dense-LQ (48 features), reducing three-city waiting by \textbf{$-62.85$~s} ($260.76 \to 197.91$~s), saving $36.98$~veh-h, raising completion from $76.07\%$ to $83.75\%$, and cutting Los Angeles collapses from \textbf{19/20 (95\%)} to \textbf{4/20 (20\%)}. Yet unfactored Deconf-Dense-LQ still trails pure analytical Cons-MP ($193.59$~s) and Cons-GP ($185.29$~s).
+  \item \textbf{Causal mechanism parent factoring:} Restricting each head to its sparse parent set ($\mathcal{M}_{1a}$: 28, $\mathcal{M}_{1b}$: 16, $\mathcal{M}_2$: 15) lowers three-city waiting by another \textbf{$-38.44$~s} ($197.91 \to 159.48$~s; $-101.29$~s total versus Dense-LQ, $-38.8\%$), bringing completion to $86.79\%$ and Los Angeles collapses to \textbf{1/20 (5\%)}. While not independently confirmed by the heavy-tailed Family-1 arithmetic-mean test (Holm $p=1.0000$), this second step is supported by Cohort~B replication ($-35.48$~s, Holm $p=0.0203$), Jinan 20-seed unanimity ($-3.99$~s, $p=1.53\times 10^{-5}$), and the exploratory Wilcoxon test (Holm $p=0.0377$).
+  \item \textbf{Source signal verification:} Within-domain permutation of source residuals (Source-Placebo, MP) degrades waiting to $200.67$~s ($+41.20$~s, 4/20 collapses), while discarding source trajectories entirely (Target-Only FS-30m, MP) yields 20/20 collapses ($395.16$~s, Family-1 Holm $p<0.0001$).
+\end{enumerate}
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=\textwidth]{fig3_ablation_ladder.pdf}
+\caption{Sequential ablation and disjoint replication. (a) Three-step near-factorial ablation under pure Max-Pressure across 20 held-out seeds, tracking successive waiting-time and LA collapse-rate reductions from static-geometry deconfounding ($-62.9$~s, $19/20 \to 4/20$) and causal mechanism parent factoring ($-38.4$~s, $4/20 \to 1/20$). (b) Paired three-city waiting-time differences on disjoint replication Cohort~B (10 seeds) with 95\% block-bootstrap CIs and Holm-adjusted significance indicators (6/8 significant at $p<0.05$).}
+\label{fig:ablation_ladder}
+\end{figure*}
+
+\subsection{Multi-Draw Adaptation Robustness (Experiment~C)}
+Experiment~C repeats optional passive adaptation across three disjoint two-seed draws ($d_0, d_1, d_2$) evaluated on Cohort~A (720 cells; Table~\ref{tab:exp_cd}(a) and Fig.~\ref{fig:adaptation_draws}). Two findings stand out: (i) \textbf{zero-shot transfer ($B=0$) outperforms few-shot adaptation on average} by $11.73$~s under MP ($179.26$ vs.\ $190.99$~s) and $9.65$~s under SAGP ($197.70$ vs.\ $207.35$~s); and (ii) relative to matched-budget Target-Only learning under 30-min MP, Red-Gated EB substantially reduces observed between-draw variability—cutting sample SD by \textbf{$3.20\times$} ($18.86$~s vs.\ $60.29$~s), reducing worst-draw waiting by $104.65$~s ($212.77$ vs.\ $317.42$~s), preserving minimum three-city completion at $83.70\%$ (vs.\ $73.18\%$), and cutting Los Angeles collapsing evaluations from 16/30 (53.3\%, including 10/10 on $d_0$) to 4/30 (13.3\%: 1/10, 1/10, and 2/10 across draws $d_0$--$d_2$, with zero collapses in Jinan or Salt Lake). Because every adapted arm still had 0/3 completely collapse-free Los Angeles draws, zero-shot \method\ (MP) remains the recommended operational configuration, with Red-Gated EB retained strictly as an optional calibration layer.
+
+\begin{table}[!t]
+\centering
+\caption{Multi-Draw Adaptation Robustness (Exp.\ C) and Nested CV Penetration Response (Exp.\ D) on Cohort~A (10 Seeds)}
+\label{tab:exp_cd}
+\footnotesize
+\setlength{\tabcolsep}{2.4pt}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+\multicolumn{7}{@{}l}{\textit{(a) Experiment C: Three Independent Adaptation Draws ($d_0, d_1, d_2$, $p_{\mathrm{CV}}=10\%$, 720 Cells)}}\\
+\midrule
+Controller & Mean (s) & SD (s) & Worst (s) & Min Comp & $\Delta$ vs $B{=}0$ & LA Col.\ (/30)\\
+\midrule
+\method\ (FS-30m, MP) & \textbf{190.99} & 18.86 & \textbf{212.77} & \textbf{83.70\%} & $+11.73$ & \textbf{4/30 (13.3\%)}\\
+\method\ (FS-60m, SAGP) & 207.35 & \textbf{9.84} & 217.39 & 82.84\% & $+9.65$ & 7/30 (23.3\%)\\
+Target-Only (FS-30m, MP) & 249.40 & 60.29 & 317.42 & 73.18\% & $+70.14$ & 16/30 (53.3\%)\\
+Target-Only (FS-30m, SAGP) & 285.21 & 41.30 & 332.40 & 72.66\% & $+87.51$ & 20/30 (66.7\%)\\
+\midrule
+\multicolumn{7}{@{}l}{\textit{(b) Experiment D: Three-City Mean Waiting Time (s) Across 5 Nested $p_{\mathrm{CV}}$ Levels (2,400 Rows)}}\\
+\midrule
+Controller & $5\%$ & $10\%$ & $20\%$ & $50\%$ & $100\%$ & Monotone?\\
+\midrule
+Oracle-MP (Full Obs.) & 101.63 & 101.63 & 101.63 & 101.63 & 101.63 & Ceiling\\
+Cons-GP (Physics) & 227.09 & 220.06 & 168.62 & 125.60 & 123.92 & Yes\\
+Cons-MP (Physics) & 290.69 & 240.72 & 185.91 & 153.47 & 121.95 & Yes\\
+Cons-SAGP (Physics) & 283.76 & \textbf{179.06} & \textbf{131.74} & 123.35 & 122.02 & Yes\\
+\textbf{\method\ ($B{=}0$, MP) [Prim.]} & 208.44 & 179.26 & 155.70 & \textbf{116.21} & 103.95 & \textbf{Yes (3/3 cities)}\\
+\method\ ($B{=}0$, SAGP) & \textbf{174.37} & 197.70 & 134.31 & 117.03 & 102.26 & No (LA $10\%$)\\
+\method\ (FS-30m, MP) & 210.46 & 180.28 & 201.15 & 116.35 & 103.95 & No (LA $20\%$)\\
+\method\ (FS-60m, SAGP) & 223.79 & 197.47 & 177.04 & 117.05 & \textbf{101.98} & Yes\\
+\bottomrule
+\end{tabular}%
+}
+\vspace{2pt}
+\begin{minipage}{\columnwidth}\scriptsize
+Note: In Exp.~C, law-matched zero-shot $B=0$ waiting on Cohort~A is $179.26$~s (MP) and $197.70$~s (SAGP); all four adapted arms had 0/3 collapse-free LA draws and 0/30 Jinan/Salt Lake collapses. In Exp.~D, learned models are penetration-matched using 16 passive source hours at each $p_{\mathrm{CV}}$ under nested hashing~\eqref{eq:cv_hash}.
+\end{minipage}
+\end{table}
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=\textwidth]{fig6_adaptation_draws.pdf}
+\caption{Multi-draw adaptation robustness across three disjoint target adaptation draws ($d_0, d_1, d_2$) on Cohort~A at $p_{\mathrm{CV}}=10\%$. (a) Three-city mean waiting time with between-draw sample SD bars and individual draw points versus zero-shot $B=0$ reference lines: zero-shot outperforms few-shot on average, while Red-Gated EB cuts sample SD by $3.20\times$ relative to matched 30-min Target-Only MP. (b) Los Angeles collapse counts per draw and total across 30 draw--seed evaluations (zero collapses occurred in Jinan or Salt Lake City).}
+\label{fig:adaptation_draws}
+\end{figure*}
+
+\subsection{Penetration-Rate Response Across 5\%--100\% CV (Experiment~D)}
+Experiment~D evaluates five nested CV penetration levels $p_{\mathrm{CV}} \in \{5\%, 10\%, 20\%, 50\%, 100\%\}$ on Cohort~A (2,400 rows) using penetration-matched source models (16 passive source hours per level). Table~\ref{tab:exp_cd}(b) and Fig.~\ref{fig:penetration_curve} show three empirical findings:
+\begin{enumerate}
+  \item \textbf{Empirical monotonicity across all five levels and all three cities:} Zero-shot \method\ (MP) decreases waiting time monotonically on the three-city composite ($208.44 \to 179.26 \to 155.70 \to 116.21 \to 103.95$~s) and in every city individually—Los Angeles ($456.95 \to 390.15 \to 330.39 \to 229.47 \to 202.00$~s), Jinan ($139.31 \to 124.83 \to 116.41 \to 100.48 \to 92.67$~s), and Salt Lake City ($29.05 \to 22.79 \to 20.29 \to 18.68 \to 17.19$~s) (a pattern also shared by FS-60m SAGP and Cons-MP, whereas zero-shot SAGP and FS-30m MP exhibit non-monotonic Los Angeles fluctuations at 10\%--20\% CV). Thus zero-shot MP is the sole zero-shot \method\ configuration that improves monotonically across all five evaluated levels in every city.
+  \item \textbf{Consistent margins over analytical Max-Pressure:} Zero-shot \method\ (MP) beats law-matched Cons-MP at \textbf{5/5} penetration levels by $-82.25$, $-61.46$, $-30.21$, $-37.26$, and $-18.00$~s. At 5\% sparsity, zero-shot \method\ (SAGP) reaches $174.37$~s ($-109.38$~s versus Cons-SAGP's $283.76$~s).
+  \item \textbf{Convergence toward full-state Oracle-MP:} At $p_{\mathrm{CV}}=100\%$, all \method\ arms lie within $+0.35$ to $+2.32$~s of Oracle-MP ($101.63$~s)—reaching $103.95$~s (zero-shot MP), $102.26$~s (zero-shot SAGP), and $101.98$~s (FS-60m SAGP)—whereas analytical conservation controllers remain $20.3$--$22.3$~s above Oracle-MP ($121.95$--$123.92$~s).
+\end{enumerate}
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=\textwidth]{fig5_penetration_curve.pdf}
+\caption{Nested five-level CV penetration response ($p_{\mathrm{CV}} \in \{5\%,10\%,20\%,50\%,100\%\}$) on Cohort~A across (a) the three-city composite, (b) Los Angeles, (c) Jinan, and (d) Salt Lake City. Shaded bands mark the sparse-CV regime ($p_{\mathrm{CV}} \le 20\%$). Primary zero-shot \method\ (MP) empirically lowers waiting time monotonically across all five levels in every city, beats Cons-MP at 5/5 levels, and converges within $+2.32$~s of Oracle-MP at 100\% CV.}
+\label{fig:penetration_curve}
+\end{figure*}
+
+\subsection{Offline Data Efficiency and Online Execution Footprint}
+For the primary $p_{\mathrm{CV}}=10\%$ deployment, \method\ requires exactly \textbf{16~h of passive source simulations} across six domains with zero counterfactual simulator branching and \textbf{zero target-city simulation hours} ($B=0$). Online control executes a single network-wide vectorized three-head tree inference pass per 10-s epoch followed by deterministic sandwich clipping and scalar phase summation, requiring neither online simulation rollouts nor GPU acceleration.
+
+% ================================================================
+% VI. DISCUSSION AND LIMITATIONS
+% ================================================================
+\section{Discussion and Limitations}
+\label{sec:discussion}
+
+\textit{1) Interpreting heavy-tailed Los Angeles bistability:} Los Angeles exhibits an operationally discontinuous regime in which isolated gridlock episodes exert disproportionate leverage over unweighted arithmetic means. Under the pre-registered 20-seed analysis, zero-shot \method\ (MP) achieved a 5\% observed collapse frequency (1/20, tied with its two few-shot MP siblings and Oracle-SAGP, versus 10\%--100\% among all non-\method\ partial-CV comparators), yet did not satisfy the pre-registered Los Angeles mean-superiority or $+5.0$-s non-inferiority criteria. We therefore interpret the Los Angeles result strictly as an operational robustness finding—lower observed collapse incidence—rather than statistically established mean superiority or non-inferiority on that corridor.
+
+\textit{2) Zero-shot deployment versus optional few-shot calibration:} Experiment~C shows that zero-target-label transfer ($B=0$) outperformed few-shot adaptation on average across three disjoint target logging draws. Under sparse 10\% CV sensing, 30--60~min of passive target logs can pass the 5\% offline OOF gate yet degrade closed-loop waiting on held-out seeds. Zero-shot \method\ (MP) is therefore the recommended configuration for immediate cross-city deployment, with Red-Gated EB serving solely as an optional calibration layer that reduces observed between-draw variability relative to target-only learning.
+
+\textit{3) Methodological boundaries and deployment assumptions:} Five scope boundaries delimit our conclusions. First, \method\ is a knowledge-guided causal-factored physical mechanism architecture, not a statistically identified structural causal graph discovered from data, and excluding raw static geometry does not eliminate indirect scale cues embedded in ratios or anchors. Second, Experiment~D empirically evaluates five discrete penetration levels using penetration-matched source fits rather than proving continuous monotonicity or decomposing offline bias at every penetration; joint online penetration estimation~\cite{zhao2022maximum} and unified multi-penetration training remain natural extensions. Third, online inference assumes approximately uniform CV spatial sampling and internal-box presence sensing inside the shared clearance executor. Fourth, as documented in Section~\ref{sec:method}, three implementation details govern exact parity across arms: the two-seed moving OOF capacity proxy during optional adaptation, inlet-pooled versus phase-active downstream aggregation and non-incoming exit formulas between partial-CV and Oracle controllers, and the fractional-versus-percentage occupancy unit convention in the secondary GP sensitivity arms. Fifth, Theorem~\ref{thm:lyapunov} analyzes point-queue Lyapunov drift conditioned on estimation error and surrogate-law mismatch (Remark~\ref{rem:scope}); extending formal bounds to finite-storage spillback networks remains an open theoretical challenge.
+
+% ================================================================
+% VII. CONCLUSION
+% ================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+
+We introduced \method, a zero-shot cross-city traffic signal control framework for sparse connected-vehicle networks that transfers deconfounded, causally factored latent lane states rather than topology-coupled control policies. Trained from 16~h of passive source simulations across six domains without counterfactual branching, \method\ combines three sparse physical-mechanism residual heads with conditional joint physical sandwich projection and analytical Max-Pressure control, supported by formal feasibility, action-margin, and point-queue Lyapunov drift guarantees. Across 5,520 distinct SUMO~1.22.0 evaluation cells in Los Angeles, Jinan, and Salt Lake City, zero-shot \method\ (MP) delivered leading zero-shot composite waiting time (159.48~s) and vehicle-hours (490.62~veh-h), achieved a 5\% observed Los Angeles collapse rate (1/20), demonstrated successive sequential ablation gains from geometry deconfounding and causal factoring, cleared 6/8 Holm-adjusted comparisons in the disjoint replication cohort, and empirically improved monotonically across 5\%--100\% CV penetration to within 2.32~s of Oracle-MP. Future work will integrate online penetration estimation, multi-penetration unified models, and field validation under non-uniform CV fleets.
+
+% ================================================================
+% APPENDIX A: PROOFS OF THEORETICAL RESULTS
+% ================================================================
+\appendices
+\section{Proofs of Theorems~\ref{thm:sandwich}--\ref{thm:lyapunov}}
+\label{app:proofs}
+
+\begin{IEEEproof}[Proof of Theorem~\ref{thm:sandwich}]
+\textit{Part 1 (Observed-CV consistency):} Since $\bar{h}_\ell = \max(\underline{h}_\ell, C_\ell - \underline{m}_\ell) \ge \underline{h}_\ell$ and $\bar{m}_\ell = \max(\underline{m}_\ell, C_\ell - \hat{h}_\ell) \ge \underline{m}_\ell$, both clipping intervals $[\underline{h}_\ell, \bar{h}_\ell]$ and $[\underline{m}_\ell, \bar{m}_\ell]$ are non-empty for all $(\tilde{h}_\ell,\tilde{m}_\ell) \in \R^2$. Thus $\hat{h}_\ell \ge \underline{h}_\ell \ge h_\ell^{\mathrm{CV}}$ and $\hat{m}_\ell \ge \underline{m}_\ell = m_\ell^{\mathrm{CV}}$ unconditionally, while $\underline{o}_{\mathrm{down},\ell} \in [0,100]$ ensures $\hat{o}_{\mathrm{down},\ell} \in [\underline{o}_{\mathrm{down},\ell}, 100]$.
+
+\textit{Part 2 (Conditional joint storage feasibility):} Under $\underline{h}_\ell + \underline{m}_\ell \le C_\ell$, we have $C_\ell - \underline{m}_\ell \ge \underline{h}_\ell$, so $\bar{h}_\ell = C_\ell - \underline{m}_\ell$. Equation~\eqref{eq:proj_h} yields $\hat{h}_\ell \le C_\ell - \underline{m}_\ell$, i.e., $C_\ell - \hat{h}_\ell \ge \underline{m}_\ell$. Substituting into \eqref{eq:proj_m} gives $\bar{m}_\ell = C_\ell - \hat{h}_\ell$, hence $\hat{m}_\ell \le C_\ell - \hat{h}_\ell$ and $\hat{h}_\ell + \hat{m}_\ell \le C_\ell$.
+
+\textit{Part 3 (Error contraction):} Under the stated box assumptions, $h_\ell^\star \le C_\ell - m_\ell^\star \le C_\ell - \underline{m}_\ell = \bar{h}_\ell$, so $h_\ell^\star \in [\underline{h}_\ell, \bar{h}_\ell]$. Because scalar clipping onto a closed convex interval containing $h_\ell^\star$ is non-expansive, $|\hat{h}_\ell - h_\ell^\star| \le |\tilde{h}_\ell - h_\ell^\star|$, and identically $|\hat{o}_{\mathrm{down},\ell} - o_{\mathrm{down},\ell}^\star| \le |\tilde{o}_{\mathrm{down},\ell} - o_{\mathrm{down},\ell}^\star|$. For moving demand, two cases exhaust all possibilities:
+\begin{itemize}
+  \item \emph{Case A ($m_\ell^\star \le \bar{m}_\ell = C_\ell - \hat{h}_\ell$):} Then $m_\ell^\star \in [\underline{m}_\ell, \bar{m}_\ell]$, so non-expansiveness gives $|\hat{m}_\ell - m_\ell^\star| \le |\tilde{m}_\ell - m_\ell^\star|$.
+  \item \emph{Case B ($m_\ell^\star > \bar{m}_\ell = C_\ell - \hat{h}_\ell$):} Because $m_\ell^\star \le C_\ell - h_\ell^\star$, this requires $\hat{h}_\ell > h_\ell^\star$ and yields
+  \[
+    0 < m_\ell^\star - \bar{m}_\ell \le (C_\ell - h_\ell^\star) - (C_\ell - \hat{h}_\ell) = \hat{h}_\ell - h_\ell^\star.
+  \]
+  If $\tilde{m}_\ell \ge \bar{m}_\ell$, then $\hat{m}_\ell = \bar{m}_\ell$ and $|\hat{m}_\ell - m_\ell^\star| = m_\ell^\star - \bar{m}_\ell \le |\hat{h}_\ell - h_\ell^\star|$. If instead $\tilde{m}_\ell < \bar{m}_\ell < m_\ell^\star$, then $\hat{m}_\ell = \max(\underline{m}_\ell, \tilde{m}_\ell) \in [\tilde{m}_\ell, \bar{m}_\ell]$ lies between $\tilde{m}_\ell$ and $m_\ell^\star$, so $|\hat{m}_\ell - m_\ell^\star| \le |\tilde{m}_\ell - m_\ell^\star|$.
+\end{itemize}
+Combining both cases proves \eqref{eq:contraction}.
+\end{IEEEproof}
+
+\begin{IEEEproof}[Proof of Theorem~\ref{thm:margin}]
+For any lane $\ell$ with $L_\ell \ge L_{\mathrm{veh}} = 5.0$~m, since $\clip(\cdot,0,1)$ is $1$-Lipschitz and $L_{\mathrm{veh}}/L_\ell \le 1$,
+\begin{align*}
+  &|\tilde{o}_{\mathrm{frac}}(\hat{h}_\ell,\hat{m}_\ell) - o_{\mathrm{frac},\ell}^\star|\\
+  &\quad \le |\tilde{o}_{\mathrm{frac}}(\hat{h}_\ell,\hat{m}_\ell) - \tilde{o}_{\mathrm{frac}}(h_\ell^\star,m_\ell^\star)| + \delta_{\mathrm{occ},\ell}\\
+  &\quad \le |\hat{h}_\ell - h_\ell^\star| + |\hat{m}_\ell - m_\ell^\star| + \delta_{\mathrm{occ},\ell}.
+\end{align*}
+Applying the triangle inequality to \eqref{eq:q_eff_true} and \eqref{eq:q_eff_hat} yields \eqref{eq:qeff_lip}.
+
+Next, since $\hat{a}_i$ is a $\tau$-approximate maximizer of $\widehat{S}_i$, we have $\widehat{S}_i(a_i^\star) - \widehat{S}_i(\hat{a}_i) \le \tau$. Adding and subtracting $\widehat{S}_i$ gives
+\begin{align*}
+  0 &\le S_i(a_i^\star) - S_i(\hat{a}_i)\\
+    &= \bigl[S_i(a_i^\star) - \widehat{S}_i(a_i^\star)\bigr] + \bigl[\widehat{S}_i(a_i^\star) - \widehat{S}_i(\hat{a}_i)\bigr]\\
+    &\quad + \bigl[\widehat{S}_i(\hat{a}_i) - S_i(\hat{a}_i)\bigr]\\
+    &\le \varepsilon_S + \tau + \varepsilon_S = 2\,\varepsilon_S + \tau,
+\end{align*}
+proving \eqref{eq:pressure_regret}. If $a_i^\star$ is unique with margin $\gamma_S > \tau$ and $\varepsilon_S < \tfrac{1}{2}(\gamma_S - \tau)$, every $a \neq a_i^\star$ satisfies $S_i(a_i^\star) - S_i(a) \ge \gamma_S > 2\varepsilon_S + \tau$, contradicting \eqref{eq:pressure_regret} unless $\hat{a}_i = a_i^\star$.
+\end{IEEEproof}
+
+\begin{IEEEproof}[Proof of Theorem~\ref{thm:lyapunov}]
+Let $\Delta_\ell(t) = A_\ell(t) + \sum_{k \in \mathcal{L}} r_{k\ell}\,d_k(t) - d_\ell(t)$ so that $x_\ell(t+1) = x_\ell(t) + \Delta_\ell(t)$. Expanding $V(x(t+1)) - V(x(t))$ gives
+\begin{equation}
+  V(x(t+1)) - V(x(t)) = \sum_{\ell \in \mathcal{L}} x_\ell(t)\Delta_\ell(t) + \frac{1}{2}\sum_{\ell \in \mathcal{L}} \Delta_\ell(t)^2.
+  \label{eq:lyap_expand}
+\end{equation}
+Since $0 \le d_k(t) \le s_{\max}$ and $A_\ell(t) \ge 0$, $|\Delta_\ell(t)| \le A_\ell(t) + (1+\sum_k r_{k\ell})s_{\max}$. Applying $(u+v)^2 \le 2u^2 + 2v^2$ and the conditional second-moment bound $\E[A_\ell(t)^2 \mid x(t)] \le M_A$ yields
+\begin{align*}
+  \frac{1}{2}\sum_{\ell \in \mathcal{L}}\E\bigl[\Delta_\ell(t)^2 \mid x(t)\bigr]
+  &\le \sum_{\ell \in \mathcal{L}}\!\left[M_A + \left(1+\sum_{k \in \mathcal{L}} r_{k\ell}\right)^2 s_{\max}^2\right]\\
+  &\triangleq K_1.
+\end{align*}
+
+For the linear term in \eqref{eq:lyap_expand}, set $w_k(t) = x_k(t) - \sum_{\ell \in \mathcal{L}} r_{k\ell} x_\ell(t)$. Rearranging sums gives $\sum_\ell x_\ell(t)\bigl(\sum_k r_{k\ell} d_k(t) - d_\ell(t)\bigr) = -\sum_k d_k(t) w_k(t)$. Comparing $d_k(t)w_k(t)$ against $s_k(\hat{a}(t))w_k(t)$: if $x_k(t) \ge s_k(\hat{a}(t))$, then $d_k(t) = s_k(\hat{a}(t))$ with zero difference; if $x_k(t) < s_k(\hat{a}(t))$, then $d_k(t) = x_k(t) \ge 0$ and $w_k(t) \le x_k(t)$ (since $r_{k\ell}, x_\ell(t) \ge 0$), whence
+\begin{align*}
+  \bigl(s_k(\hat{a}(t)) - d_k(t)\bigr)w_k(t) &\le \bigl(s_k(\hat{a}(t)) - x_k(t)\bigr)x_k(t)\\
+  &\le \frac{s_k(\hat{a}(t))^2}{4} \le \frac{s_{\max}^2}{4}.
+\end{align*}
+Summing over $k \in \mathcal{L}$ and using $s_k(\hat{a}(t)) = s_k(\hat{a}_i(t))\ind\{k \in \mathcal{G}_i(\hat{a}_i(t))\}$ for $k \in \mathcal{L}_{\mathrm{in}}(i)$ gives $\sum_k s_k(\hat{a}(t))w_k(t) = \sum_{i \in \mathcal{I}} W_i(\hat{a}_i(t); x(t))$ and hence
+\begin{equation}
+  -\sum_{k \in \mathcal{L}} d_k(t)\,w_k(t) \le -\sum_{i \in \mathcal{I}} W_i(\hat{a}_i(t);x(t)) + \frac{|\mathcal{L}|s_{\max}^2}{4}.
+  \label{eq:discharge_gap}
+\end{equation}
+
+Next, because $\kappa > 0$, any $\tau_{\mathrm{tie}}$-approximate maximizer $\hat{a}_i(t)$ of $P_i(\cdot;\hat{q}(t))$ is a $(\kappa\tau_{\mathrm{tie}})$-approximate maximizer of $\kappa P_i(\cdot;\hat{q}(t))$. Applying Theorem~\ref{thm:margin}'s score-regret bound \eqref{eq:pressure_regret} with $S_i(\cdot) = W_i(\cdot;x(t))$, $\widehat{S}_i(\cdot) = \kappa P_i(\cdot;\hat{q}(t))$, $\tau = \kappa\tau_{\mathrm{tie}}$, and discrepancy bound \eqref{eq:law_decomp} yields
+\begin{equation}
+\begin{split}
+  W_i(\hat{a}_i(t);x(t)) &\ge W_i(a_i^\star(t);x(t))\\
+  &\quad - 2\bigl(\kappa\,\varepsilon_i(t) + \delta_i^{\mathrm{law}}(t) + \tfrac{1}{2}\kappa\tau_{\mathrm{tie}}\bigr),
+\end{split}
+  \label{eq:w_regret}
+\end{equation}
+where $a_i^\star(t) \in \argmax_{a_i \in \mathcal{A}_i} W_i(a_i;x(t))$. Since $\mathcal{A} = \prod_{i \in \mathcal{I}}\mathcal{A}_i$, the profile $a^\star(t) = (a_i^\star(t))_{i \in \mathcal{I}}$ maximizes $\sum_i W_i(a_i;x(t))$ over all joint actions, including the stabilizing stationary policy $\pi^\star$:
+\begin{align}
+  &\sum_{\ell \in \mathcal{L}} x_\ell(t)\lambda_\ell - \sum_{i \in \mathcal{I}} W_i(a_i^\star(t);x(t))\nonumber\\
+  &\quad \le \sum_{\ell \in \mathcal{L}} x_\ell(t)\lambda_\ell - \E_{\pi^\star}\!\left[\sum_{i \in \mathcal{I}} W_i(a_i;x(t))\right]\nonumber\\
+  &\quad = \sum_{\ell \in \mathcal{L}} x_\ell(t)\!\left(\lambda_\ell + \sum_{k \in \mathcal{L}} r_{k\ell}\bar{s}_k^{\pi^\star} - \bar{s}_\ell^{\pi^\star}\right) \le -\eta\|x(t)\|_1.
+  \label{eq:stab_slack}
+\end{align}
+Taking conditional expectation of \eqref{eq:lyap_expand} given $x(t)$, substituting $\E[A_\ell(t)\mid x(t)] = \lambda_\ell$, and combining $K_1$ with \eqref{eq:discharge_gap}--\eqref{eq:stab_slack} establishes \eqref{eq:lyap_drift} with $B = K_1 + \tfrac{1}{4}|\mathcal{L}|s_{\max}^2$.
+
+Finally, taking unconditional expectations of \eqref{eq:lyap_drift}, applying $\E[\Xi(t)] \le \bar{\Xi}$, and telescoping over $t = 0, \dots, T-1$ with $\E[V(x(0))] < \infty$ yields
+\begin{align*}
+  0 \le \E[V(x(T))] &\le \E[V(x(0))] + T(B + 2\bar{\Xi})\\
+  &\quad - \eta\sum_{t=0}^{T-1}\E[\|x(t)\|_1].
+\end{align*}
+Dividing by $\eta T$ and taking $\limsup_{T\to\infty}$ proves \eqref{eq:queue_bound}.
+\end{IEEEproof}
+
+% ================================================================
+% REFERENCES
+% ================================================================
+\def\IEEEtriggercmd{\newpage}
+\IEEEtriggeratref{38}
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\end{document}
