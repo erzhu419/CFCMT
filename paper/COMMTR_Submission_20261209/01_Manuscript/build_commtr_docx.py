@@ -633,7 +633,7 @@ def build_table1() -> tuple[str, etree._Element, str]:
         ["M1b", "16", "Eq. (8)", "Shared core (9); moving and slow-only CV counts, speed ratio, expected free-flow moving count, 1-hop upstream neighbor conservation queue and 60-s arrival EMA."],
         ["M2", "15", "Eq. (9)", "Downstream CV vehicle/halt/slow/occupancy counts, downstream shockwave and conservation queues, capacity and speed ratios, red/green ages, 300-s arrival EMA, 1-hop downstream neighbor queue, observed exit flag, p_CV."],
     ]
-    note = "Note: Five raw static-geometry columns (lane length, speed limit, storage capacity, free-flow travel time, downstream lane length) are excluded from residual trees. Exact parent union: 28 + 16 + 15 - 9 - 2 - 1 + 1 = 48 features."
+    note = "Note: Shared core (9) comprises red/green ages, green indicator, time since last CV, 60-s/300-s arrival EMAs, p_CV, CV presence flag, and CV occupancy/p_CV. Five raw static-geometry columns (lane length, speed limit, storage capacity, free-flow travel time, downstream lane length) are excluded from residual trees. Full 48-feature inventory appears in Table S5 (ESM)."
     # Single-column width ~ 5040 twips
     tbl = make_commtr_table(headers, rows, [560, 480, 740, 3260], ["left", "center", "center", "left"], sz_half_pt=16)
     return cap, tbl, note

@@ -13,11 +13,11 @@
 
 | 编号 | 文件路径（相对 `COMMTR_Submission_20261209/`） | ScholarOne 对应上传栏位 | 规格与自检结果 |
 |---|---|---|---|
-| **1** | `01_Manuscript/COMMTR_Manuscript_CFCMT_LQ.docx` | **Main Document (Microsoft Word)** *(必传)* | 基于官方 `COMMTR_Manuscript Template.docx` 制作：**严格 10 页（0 超页费）**、6,454 正文词（≤ 7,000）、230 词摘要（≤ 250）、6 个小写关键词、8 个主图表（5 图 + 3 表 ≤ 8）、十进制标题、原生 Word OMML 编号公式（Eq. (1)–(17)）、Author-Year 规范引文与 41/41 字母排序参考文献、含全部 6 项强制文末声明与 4 位作者简介 |
+| **1** | `01_Manuscript/COMMTR_Manuscript_CFCMT_LQ.docx` | **Main Document (Microsoft Word)** *(必传)* | 基于官方 `COMMTR_Manuscript Template.docx` 制作：**严格 10 页（0 超页费）**、6,633 正文词（≤ 7,000）、230 词摘要（≤ 250）、6 个小写关键词、8 个主图表（5 图 + 3 表 ≤ 8）、十进制标题、原生 Word OMML 编号公式（Eq. (1)–(17)）、Author-Year 规范引文与 41/41 字母排序参考文献、含全部 6 项强制文末声明与 4 位作者简介 |
 | **1b** | `01_Manuscript/COMMTR_Manuscript_CFCMT_LQ_Preview.pdf` | *(仅供本地核对排版；若系统需要也可作为辅助预览)* | Microsoft Word 原生导出 10 页 PDF，已逐页视觉审校 |
 | **2** | `01_Manuscript/figures/Fig1.tif` ～ `Fig5.tif` | **Figure** *(必传独立高清原图)* | 全部严格 **600 dpi LZW 压缩 TIFF**，物理宽度 12.31–15.57 cm（全部 < 16 cm），Times New Roman 9 pt（无加粗无斜体），白底、句首大写、坐标轴单位带括号 |
 | **3** | `02_Graphical_Abstract/Graphical_Abstract_COMMTR.tif`（及 `.jpg` / `.pdf`） | **Graphical Abstract** *(必传独立文件)* | 严格推荐分辨率 **2656 × 1062 px**（26 cm × 10 cm 横版），直观概括问题、CFCMT-LQ 三机理因果架构与 5,520 cells 核心结果 |
-| **4** | `03_ESM/COMMTR_ESM_CFCMT_LQ.pdf` | **Electronic Supplementary Material (ESM)** *(单文件 PDF)* | 5 页规范 PDF（0 LaTeX 警告/错误），完整包含 Appendix S1（Theorems 1–3 完整证明）、Algorithm S1、Tables S1–S4 及 Fig. S1（零科学内容删减，同时确保正文稳控 10 页内） |
+| **4** | `03_ESM/COMMTR_ESM_CFCMT_LQ.pdf` | **Electronic Supplementary Material (ESM)** *(单文件 PDF)* | 6 页规范 PDF（0 LaTeX 错误/警告），完整包含 Appendix S1（Theorems 1–3 完整证明）、Algorithm S1、Tables S1–S5（含完整 48 特征 + 5 剔除几何特征明细表）及 Fig. S1（零科学内容删减，同时确保正文稳控 10 页内） |
 | **5** | `04_Replication_Package/Replication_Explanatory_File_COMMTR.docx` | **Replication Package Explanatory File / Supplemental File for Data Editor** *(初投必传)* | 基于官方 `ETS-Data` Word 模板（保留官方 Logo 与结构），逐项填齐 Access、Data、Code、Simulation (SUMO 1.22.0)、Experiment Design 与一步复现映射 |
 | **6** | `04_Replication_Package/CFCMT_LQ_COMMTR_Replication_Package.zip` | **Supplementary / Replication Package** 或上传 GitHub / ETS-Data | 轻量全自包含复现包（代码 + 25/25 单元测试 + 14 个 SUMO 1.22.0 完整路网 + 33 份封存 JSON/MD 账本 + 一键复现全部图表脚本，实测 `< 10 s` 跑通） |
 | **6b** | `jtl311linux:/data/shared/CFCMT/ETS_Data_Full_Package_20261209/CFCMT_LQ_ETS_Data_Full_Archive_20261209.zip` | **上传至 ETS-Data (`https://ets-data.sciopen.com`)** | 全量归档包：在轻量包基础上额外包含全部 **29 个 `.npz` 原始数据集**与 **128 个 `.pkl` 训练模型**，上传 ETS-Data 后立即可获永久 DOI 与 CSTR |
@@ -87,7 +87,7 @@
 ## 5. COMMTR 初审硬性合规自检表（防 Reject without review）
 
 - [x] Microsoft Word `.docx` 格式，严格套用官方 `COMMTR_Manuscript Template.docx`（保留 `Commun Transp Res` 刊头、第 1 页单位脚注、CC BY 4.0 许可与清华出版社/SciOpen 徽标）
-- [x] 正文严格控制在 **10 页**（2026–2027 年免 APC 且 **0 超页费**），**6,454 词**（≤ 7,000 词），**8 个主图表**（5 图 + 3 表 ≤ 8）
+- [x] 正文严格控制在 **10 页**（2026–2027 年免 APC 且 **0 超页费**），**6,633 词**（≤ 7,000 词），**8 个主图表**（5 图 + 3 表 ≤ 8）
 - [x] 摘要 **230 词**（≤ 250 词），独立完整无未定义缩写、无文献引用
 - [x] 关键词 6 个，全小写规范格式且缩写附全称
 - [x] 十进制节标题、子标题句首大写；公式为原生可编辑 Word OMML 并以 `Eq. (1)`–`Eq. (17)` 顺序引用

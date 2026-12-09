@@ -163,7 +163,7 @@ Fit deconfounded residual HGB heads $f_h(\mathbf{z}^{(h)})$, $f_m(\mathbf{z}^{(m
 \end{algorithm}
 
 % ================================================================
-\section*{Supplementary Tables S1--S4 and Fig. S1}
+\section*{Supplementary Tables S1--S5 and Fig. S1}
 % ================================================================
 
 \begin{table}[ht!]
@@ -281,5 +281,32 @@ CFCMT-LQ (FS-60m, SAGP) & 223.79 & 197.47 & 177.04 & 117.05 & 101.98 & Yes\\
 \caption{Multi-draw adaptation robustness across three disjoint target adaptation draws ($d_0, d_1, d_2$) on Cohort~A at $p_{\mathrm{CV}}=10\%$. (a) Three-city mean waiting time with between-draw sample SD bars and individual draw markers compared with law-matched zero-shot ($B=0$) reference lines: zero-shot outperforms few-shot on average, while Red-Gated EB reduces between-draw SD by $3.20\times$ relative to matched 30-min Target-Only MP ($18.86$~s vs.\ $60.29$~s). (b) Los Angeles collapse counts per draw and totals across 30 draw--seed evaluations (zero collapses occurred in Jinan or Salt Lake City).}
 \label{fig:s_adaptation_draws}
 \end{figure}
+
+\begin{table}[ht!]
+\centering
+\caption{Complete 48-feature deconfounded causal-parent specification across the three lane-level residual heads ($\mathcal{M}_{1a}$: 28, $\mathcal{M}_{1b}$: 16, $\mathcal{M}_2$: 15) and the five excluded raw static-geometry covariates.}
+\label{tab:s_features}
+\footnotesize
+\begin{tabular}{@{}lc>{\raggedright\arraybackslash}p{10.6cm}@{}}
+\toprule
+Feature group & Count & Exact feature identifiers in \texttt{lane\_features.py} (permutation-invariant per-lane inputs)\\
+\midrule
+Shared core ($\mathcal{M}_{1a}\cap\mathcal{M}_{1b}$) & 9 & \texttt{red\_elapsed\_sec}, \texttt{green\_elapsed\_sec}, \texttt{is\_green\_now}, \texttt{sec\_since\_last\_cv}, \texttt{ema\_arrival\_rate\_60s}, \texttt{ema\_arrival\_rate\_300s}, \texttt{p\_cv}$^\dagger$, \texttt{has\_cv\_flag}, \texttt{cv\_occ\_inv\_p}\\
+\addlinespace[3pt]
+$\mathcal{M}_{1a}\cap\mathcal{M}_2$ only & 1 & \texttt{down\_cv\_halted\_inv\_p}\\
+\addlinespace[3pt]
+$\mathcal{M}_{1a}$-specific (halted queue) & 18 & \texttt{cv\_halted\_count}, \texttt{cv\_halted\_inv\_p}, \texttt{cv\_slow\_inv\_p}, \texttt{cv\_veh\_inv\_p}, \texttt{shockwave\_queue\_est}, \texttt{conservation\_queue\_est}, \texttt{anchor\_halted}, \texttt{anchor\_halted\_cap\_ratio}, \texttt{cv\_max\_halt\_dist\_ratio}, \texttt{red\_window\_max\_halt\_dist\_ratio}, \texttt{cv\_wait\_sec\_sum\_inv\_p}, \texttt{cv\_wait\_sec\_max}, \texttt{expected\_red\_arrivals}, \texttt{sibling\_mean\_cons\_q}, \texttt{sibling\_max\_cons\_q}, \texttt{sibling\_cv\_halted\_rate}, \texttt{has\_halted\_cv\_flag}, \texttt{down\_cons\_q\_ratio}\\
+\addlinespace[3pt]
+$\mathcal{M}_{1b}$-specific (moving demand) & 7 & \texttt{cv\_moving\_count}, \texttt{cv\_moving\_inv\_p}, \texttt{cv\_slow\_only\_inv\_p}, \texttt{cv\_speed\_ratio}, \texttt{expected\_ff\_moving}, \texttt{up\_nb\_mean\_cons\_q}, \texttt{up\_nb\_mean\_arrival\_rate}\\
+\addlinespace[3pt]
+$\mathcal{M}_2$-specific (downstream occ.) & 13 & \texttt{down\_cv\_veh\_inv\_p}, \texttt{down\_cv\_slow\_inv\_p}, \texttt{down\_cv\_occ\_inv\_p}, \texttt{down\_shockwave\_q}, \texttt{down\_cons\_q}, \texttt{down\_cap\_ratio}, \texttt{down\_speed\_ratio}, \texttt{down\_red\_elapsed}, \texttt{down\_green\_elapsed}, \texttt{down\_sec\_since\_cv}, \texttt{down\_ema\_rate\_300s}, \texttt{down\_nb\_mean\_cons\_q}, \texttt{has\_down\_lanes}\\
+\midrule
+Deconfounded union & 48 & $|\mathcal{M}_{1a}|=9+1+18=28$, $|\mathcal{M}_{1b}|=9+7=16$, $|\mathcal{M}_2|=1^\dagger+1+13=15$; exact union $9+1+18+7+13=48$\\
+\addlinespace[3pt]
+Excluded raw geometry & 5 & \texttt{lane\_length\_m}, \texttt{speed\_limit\_mps}, \texttt{lane\_cap}, \texttt{freeflow\_tt}, \texttt{down\_lane\_length} (retained only in Dense-LQ; enter CFCMT-LQ strictly inside physical anchors, dimensionless ratios, and storage bounds)\\
+\bottomrule
+\multicolumn{3}{@{}l}{\scriptsize $^\dagger$\texttt{p\_cv} is the sole feature shared by all three heads ($|\mathcal{M}_{1a}\cap\mathcal{M}_{1b}\cap\mathcal{M}_2|=1$).}
+\end{tabular}
+\end{table}
 
 \end{document}
