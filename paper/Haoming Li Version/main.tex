@@ -112,7 +112,7 @@ Transferring signal controllers across heterogeneous road topologies and demand 
 \label{sec:problem}
 
 \subsection{Nested Partial-CV Sampling and 1-Hz Causal Observer}
-Consider a signalized urban traffic network with intersections $\mathcal{I}$. Each intersection $i \in \mathcal{I}$ manages controlled incoming lanes $\mathcal{L}_{\mathrm{in}}(i)$ and immediate outgoing lanes $\mathcal{L}_{\mathrm{out}}(i)$, selecting a phase $a$ from its currently feasible green phase set $\mathcal{A}_i$ (with nominal cardinality $K_i \ge 2$, or singleton during clearance/minimum green) at $\Delta t = 10$-s epochs subject to minimum green, yellow, and occupancy-checked all-red clearance rules in SUMO~\cite{lopez2018microscopic}.
+Consider a signalized urban traffic network with intersections $\mathcal{I}$. Each intersection $i \in \mathcal{I}$ manages controlled incoming lanes $\mathcal{L}_{\mathrm{in}}(i)$ and immediate outgoing lanes $\mathcal{L}_{\mathrm{out}}(i)$, performing acyclic real-time green-phase hold/switch selection rather than fixed-cycle split or offset optimization: at each $\Delta t = 10$-s decision epoch, it selects a phase $a$ from its currently feasible green phase set $\mathcal{A}_i$ (with nominal cardinality $K_i \ge 2$, or singleton during clearance/minimum green) under a shared safe phase executor in SUMO~\cite{lopez2018microscopic} that enforces per-program minimum-green, yellow, and all-red intervals (defaulting to $5$~s, $3$~s, and $1$~s when unspecified) with $1$-s occupancy-checked all-red extensions while internal junction lanes remain occupied.
 
 Under market penetration $p_{\mathrm{CV}} \in (0,1]$, each vehicle $v$ under traffic seed $\xi$ receives trip-persistent CV membership via a deterministic hash $h(\xi,v) \in [0,1)$ (bypassing directly to $1$ when $p_{\mathrm{CV}}=1$):
 \begin{equation}
@@ -208,8 +208,7 @@ $\mathcal{M}_{1a}$ & 28 & $a_\ell^{(h)}$ in \eqref{eq:anchor_h} & Shared core (9
 $\mathcal{M}_{1b}$ & 16 & $a_\ell^{(m)}$ in \eqref{eq:anchor_m} & Shared core (9); moving \& slow-only CV counts, speed ratio $\bar{v}_\ell^{\mathrm{CV}}/v_{\max,\ell}$, expected free-flow moving $\hat{\lambda}_{\ell,60}T_{\mathrm{ff},\ell}$, 1-hop upstream neighbor mean conservation queue \& 60-s arrival EMA.\\
 $\mathcal{M}_{2}$ & 15 & $a_\ell^{(o)}$ in \eqref{eq:anchor_o} & Downstream CV veh/halt/slow/occ counts, downstream $\hat{q}_{\mathrm{sw}}$, $\hat{q}_{\mathrm{cons}}$, capacity ratio, speed ratio, red/green ages, 300-s arrival EMA, 1-hop downstream neighbor mean queue, observed downstream-lane indicator, $p_{\mathrm{CV}}$.\\
 \midrule
-\multicolumn{4}{@{}l}{\textit{Excluded raw static geometry (5 cols):} $L_\ell, v_{\max,\ell}, C_\ell, T_{\mathrm{ff},\ell}, L_{\mathrm{down},\ell}$.}\\
-\multicolumn{4}{@{}l}{\textit{Exact union:} $28+16+15-9-2-1+1=48$ deconfounded features.}\\
+\multicolumn{4}{@{}p{0.96\columnwidth}@{}}{\textit{Shared core (9):} red/green ages, green flag, time since CV, 60-s/300-s EMAs, $p_{\mathrm{CV}}$, CV flag, CV occ./$p_{\mathrm{CV}}$. \textit{Excluded geometry (5):} $L_\ell, v_{\max,\ell}, C_\ell, T_{\mathrm{ff},\ell}, L_{\mathrm{down},\ell}$. \textit{Exact union:} $28+16+15-9-2-1+1=48$ features (full inventory in Appendix~\ref{app:features}, Table~\ref{tab:full_features}).}\\
 \bottomrule
 \end{tabular}%
 }
@@ -222,9 +221,9 @@ $\mathcal{M}_{2}$ & 15 & $a_\ell^{(o)}$ in \eqref{eq:anchor_o} & Downstream CV v
 \label{fig:causal_parents}
 \end{figure*}
 
-Table~\ref{tab:mechanisms} and Fig.~\ref{fig:causal_parents}(a) specify the knowledge-guided parent factorization over the 48 deconfounded features into $\mathbf{z}_\ell^{(h)} \in \R^{28}$ ($\mathcal{M}_{1a}$, halted queue), $\mathbf{z}_\ell^{(m)} \in \R^{16}$ ($\mathcal{M}_{1b}$, moving demand), and $\mathbf{z}_\ell^{(o)} \in \R^{15}$ ($\mathcal{M}_2$, downstream occupancy). The exact parent-set intersections are $|\mathcal{M}_{1a}\cap\mathcal{M}_{1b}| = 9$ (signal ages/status, 60-s/300-s arrival EMAs, scaled CV occupancy, time since last CV, CV presence flag, and $p_{\mathrm{CV}}$), $|\mathcal{M}_{1a}\cap\mathcal{M}_2| = 2$ (downstream halted CV inverse-$p_{\mathrm{CV}}$ density and $p_{\mathrm{CV}}$), $|\mathcal{M}_{1b}\cap\mathcal{M}_2| = 1$ ($p_{\mathrm{CV}}$), and triple intersection $|\mathcal{M}_{1a}\cap\mathcal{M}_{1b}\cap\mathcal{M}_2| = 1$ ($p_{\mathrm{CV}}$), accounting exactly for $28 + 16 + 15 - 9 - 2 - 1 + 1 = 48$ distinct features.
+Table~\ref{tab:mechanisms} and Fig.~\ref{fig:causal_parents}(a) specify the knowledge-guided parent factorization over the 48 deconfounded features into $\mathbf{z}_\ell^{(h)} \in \R^{28}$ ($\mathcal{M}_{1a}$, halted queue), $\mathbf{z}_\ell^{(m)} \in \R^{16}$ ($\mathcal{M}_{1b}$, moving demand), and $\mathbf{z}_\ell^{(o)} \in \R^{15}$ ($\mathcal{M}_2$, downstream occupancy); the complete 48-feature inventory and five excluded geometry covariates are listed in Appendix~\ref{app:features} (Table~\ref{tab:full_features}). The exact parent-set intersections are $|\mathcal{M}_{1a}\cap\mathcal{M}_{1b}| = 9$ (signal ages/status, 60-s/300-s arrival EMAs, scaled CV occupancy, time since last CV, CV presence flag, and $p_{\mathrm{CV}}$), $|\mathcal{M}_{1a}\cap\mathcal{M}_2| = 2$ (downstream halted CV inverse-$p_{\mathrm{CV}}$ density and $p_{\mathrm{CV}}$), $|\mathcal{M}_{1b}\cap\mathcal{M}_2| = 1$ ($p_{\mathrm{CV}}$), and triple intersection $|\mathcal{M}_{1a}\cap\mathcal{M}_{1b}\cap\mathcal{M}_2| = 1$ ($p_{\mathrm{CV}}$), accounting exactly for $28 + 16 + 15 - 9 - 2 - 1 + 1 = 48$ distinct features. Crucially, all three heads operate at the single-lane level with weights shared across all lanes and cities, aggregating multi-lane and multi-intersection context strictly through permutation-invariant summaries (same-approach sibling-lane mean/maximum and 1-hop upstream/downstream intersection averages). Consequently, input widths remain fixed at $(28, 16, 15)$ regardless of lane count, approach layout, or phase cardinality $K_i \in \{2,4,8\}$, leaving intersection topology entirely to the parameter-free analytical phase law in~\eqref{eq:mp_score}.
 
-Each mechanism head $k \in \{h, m, o\}$ uses a regularized histogram gradient-boosted regressor~\cite{friedman2001greedy,pedregosa2011scikit} $f_k(\mathbf{z}_\ell^{(k)})$ (up to 150 boosting iterations with default early stopping, learning rate $0.05$, maximum 31 leaves, minimum 40 samples/leaf, $L_2$ penalty $10.0$, squared-error loss) trained offline on passive source rollouts to predict ground-truth residuals $r_\ell^{(k)} = y_\ell^{(k)} - a_\ell^{(k)}$. Source trajectories are collected from standard 1-h rollouts under an 80\%/20\% mixture of conservation and shockwave generalized pressure with zero counterfactual branching or state restores (16~h across six domains and two source seeds = 560,028 lane-epoch rows), weighted so every source domain receives equal total weight mass.
+Each mechanism head $k \in \{h, m, o\}$ uses a regularized histogram gradient-boosted regressor~\cite{friedman2001greedy,pedregosa2011scikit} $f_k(\mathbf{z}_\ell^{(k)})$ (up to 150 boosting iterations with default early stopping, learning rate $0.05$, maximum 31 leaves, minimum 40 samples/leaf, $L_2$ penalty $10.0$, squared-error loss) trained offline on passive source rollouts using simulator ground-truth lane queues to supervise residuals $r_\ell^{(k)} = y_\ell^{(k)} - a_\ell^{(k)}$. Source trajectories are collected from standard 1-h rollouts under an 80\%/20\% mixture of conservation and shockwave generalized pressure with zero counterfactual branching or state restores (16~h across six domains and two source seeds = 560,028 lane-epoch rows), weighted so every source domain receives equal total weight mass. At zero-shot target deployment ($B=0$), the frozen source heads require zero target-city ground-truth labels, zero roadside queue detectors, and zero retraining—relying solely on static lane geometry/topology and live 1-Hz CV telemetry.
 
 \subsection{Joint Physical Sandwich Projection and Effective Lane Demand}
 Let $\tilde{h}_\ell = a_\ell^{(h)} + \delta_\ell^{(h)}$, $\tilde{m}_\ell = a_\ell^{(m)} + \delta_\ell^{(m)}$, and $\tilde{o}_{\mathrm{down},\ell} = a_\ell^{(o)} + \delta_\ell^{(o)}$ denote unprojected mechanism outputs (with $\delta_\ell^{(k)} = f_k(\mathbf{z}_\ell^{(k)})$ in zero-shot mode). To prevent out-of-distribution residuals from violating physical consistency, \method\ applies a coupled sandwich projection that reserves capacity for observed moving CVs before clipping halted queues, and then clips moving demand against remaining storage:
@@ -752,10 +751,44 @@ Dividing by $\eta T$ and taking $\limsup_{T\to\infty}$ proves \eqref{eq:queue_bo
 \end{IEEEproof}
 
 % ================================================================
+% APPENDIX B: COMPLETE 48-FEATURE CAUSAL-PARENT SPECIFICATION
+% ================================================================
+\section{Complete Deconfounded Causal-Parent Feature Inventory}
+\label{app:features}
+
+Table~\ref{tab:full_features} enumerates all 48 deconfounded per-lane inputs supplied to the three shared-weight residual heads ($\mathcal{M}_{1a}$: 28, $\mathcal{M}_{1b}$: 16, $\mathcal{M}_2$: 15) alongside the five excluded raw static road-geometry covariates, matching \texttt{lane\_features.py} verbatim.
+
+\begin{table*}[!t]
+\centering
+\caption{Complete 48-Feature Deconfounded Causal-Parent Specification and Five Excluded Raw Static-Geometry Covariates}
+\label{tab:full_features}
+\footnotesize
+\setlength{\tabcolsep}{4.0pt}
+\begin{tabular}{@{}lc>{\raggedright\arraybackslash}p{0.70\textwidth}@{}}
+\toprule
+Feature Group & Count & Exact Feature Identifiers in \texttt{lane\_features.py} (Permutation-Invariant Per-Lane Inputs)\\
+\midrule
+Shared core ($\mathcal{M}_{1a}\cap\mathcal{M}_{1b}$) & 9 & \texttt{red\_elapsed\_sec}, \texttt{green\_elapsed\_sec}, \texttt{is\_green\_now}, \texttt{sec\_since\_last\_cv}, \texttt{ema\_arrival\_rate\_60s}, \texttt{ema\_arrival\_rate\_300s}, \texttt{p\_cv}$^\dagger$, \texttt{has\_cv\_flag}, \texttt{cv\_occ\_inv\_p}\\
+\addlinespace[2pt]
+$\mathcal{M}_{1a}\cap\mathcal{M}_2$ only & 1 & \texttt{down\_cv\_halted\_inv\_p}\\
+\addlinespace[2pt]
+$\mathcal{M}_{1a}$-specific (halted queue) & 18 & \texttt{cv\_halted\_count}, \texttt{cv\_halted\_inv\_p}, \texttt{cv\_slow\_inv\_p}, \texttt{cv\_veh\_inv\_p}, \texttt{shockwave\_queue\_est}, \texttt{conservation\_queue\_est}, \texttt{anchor\_halted}, \texttt{anchor\_halted\_cap\_ratio}, \texttt{cv\_max\_halt\_dist\_ratio}, \texttt{red\_window\_max\_halt\_dist\_ratio}, \texttt{cv\_wait\_sec\_sum\_inv\_p}, \texttt{cv\_wait\_sec\_max}, \texttt{expected\_red\_arrivals}, \texttt{sibling\_mean\_cons\_q}, \texttt{sibling\_max\_cons\_q}, \texttt{sibling\_cv\_halted\_rate}, \texttt{has\_halted\_cv\_flag}, \texttt{down\_cons\_q\_ratio}\\
+\addlinespace[2pt]
+$\mathcal{M}_{1b}$-specific (moving demand) & 7 & \texttt{cv\_moving\_count}, \texttt{cv\_moving\_inv\_p}, \texttt{cv\_slow\_only\_inv\_p}, \texttt{cv\_speed\_ratio}, \texttt{expected\_ff\_moving}, \texttt{up\_nb\_mean\_cons\_q}, \texttt{up\_nb\_mean\_arrival\_rate}\\
+\addlinespace[2pt]
+$\mathcal{M}_2$-specific (downstream occ.) & 13 & \texttt{down\_cv\_veh\_inv\_p}, \texttt{down\_cv\_slow\_inv\_p}, \texttt{down\_cv\_occ\_inv\_p}, \texttt{down\_shockwave\_q}, \texttt{down\_cons\_q}, \texttt{down\_cap\_ratio}, \texttt{down\_speed\_ratio}, \texttt{down\_red\_elapsed}, \texttt{down\_green\_elapsed}, \texttt{down\_sec\_since\_cv}, \texttt{down\_ema\_rate\_300s}, \texttt{down\_nb\_mean\_cons\_q}, \texttt{has\_down\_lanes}\\
+\midrule
+Deconfounded union & 48 & $|\mathcal{M}_{1a}|=9+1+18=28$, $|\mathcal{M}_{1b}|=9+7=16$, $|\mathcal{M}_2|=1^\dagger+1+13=15$; exact union $9+1+18+7+13=48$\\
+\addlinespace[2pt]
+Excluded raw geometry & 5 & \texttt{lane\_length\_m}, \texttt{speed\_limit\_mps}, \texttt{lane\_cap}, \texttt{freeflow\_tt}, \texttt{down\_lane\_length} (retained only in Dense-LQ; enter \method\ strictly inside physical anchors, dimensionless ratios, and storage bounds)\\
+\bottomrule
+\multicolumn{3}{@{}l}{\scriptsize $^\dagger$\texttt{p\_cv} is the sole feature shared by all three heads ($|\mathcal{M}_{1a}\cap\mathcal{M}_{1b}\cap\mathcal{M}_2|=1$).}
+\end{tabular}
+\end{table*}
+
+% ================================================================
 % REFERENCES
 % ================================================================
-\def\IEEEtriggercmd{\newpage}
-\IEEEtriggeratref{38}
 \bibliographystyle{IEEEtran}
 \bibliography{references}
 
