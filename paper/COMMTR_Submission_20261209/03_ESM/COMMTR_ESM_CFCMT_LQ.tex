@@ -1,0 +1,285 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amsthm}
+\usepackage{newtxtext,newtxmath}
+\usepackage[margin=2.0cm]{geometry}
+\usepackage[ruled,linesnumbered]{algorithm2e}
+\usepackage{array,booktabs,multirow}
+\usepackage{graphicx,url}
+\usepackage[colorlinks=true,linkcolor=blue,citecolor=blue,urlcolor=blue]{hyperref}
+
+\newcommand{\method}{CFCMT-LQ}
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\ind}{\mathbf{1}}
+\DeclareMathOperator*{\argmin}{arg\,min}
+\DeclareMathOperator*{\argmax}{arg\,max}
+\DeclareMathOperator{\clip}{clip}
+
+\renewcommand{\theequation}{S\arabic{equation}}
+\renewcommand{\thetable}{S\arabic{table}}
+\renewcommand{\thefigure}{S\arabic{figure}}
+\renewcommand{\thealgocf}{S\arabic{algocf}}
+
+\title{\Large\textbf{Electronic Supplementary Material}\\[4pt]
+\large Causal-factored latent queue transfer for zero-shot cross-city traffic signal control\\
+\large under sparse connected-vehicle observation}
+\author{Yifan Zhang$^{1,\#}$, Haoming Li$^{2,\#}$, Liang Zheng$^{1,*}$, Qifan Zhang$^{3}$\\[4pt]
+\footnotesize $^{1}$School of Traffic and Transportation Engineering, Central South University, Changsha 410075, China\\[-1pt]
+\footnotesize $^{2}$Dept.\ of Transportation Engineering, School of Ocean and Civil Engineering, Shanghai Jiao Tong University, Shanghai 200240, China\\[-1pt]
+\footnotesize $^{3}$Faculty of Information Technology, Monash University Malaysia, Subang Jaya 47500, Malaysia\\[-1pt]
+\footnotesize $^{\#}$Equal contribution.\quad $^{*}$Corresponding author: \texttt{zhengliang@csu.edu.cn}}
+\date{}
+
+\begin{document}
+\maketitle
+
+\noindent\textbf{Contents.} This Electronic Supplementary Material (ESM) accompanies the main manuscript submitted to \textit{Communications in Transportation Research} (COMMTR) and provides: (i) Appendix~S1 with complete formal proofs of Theorems~1--3; (ii) Algorithm~S1 detailing offline source fitting and online zero-shot deployment; (iii) Tables~S1--S4 reporting the multi-city benchmark, offline cross-city RMSE breakdown, full pre-registered Family~3 and Cohort~A/B results, and full numerical tables for Experiments~C and~D; and (iv) Fig.~S1 visualizing multi-draw adaptation robustness ($d_0, d_1, d_2$). All equation numbers refer to the main manuscript unless prefixed with ``S''.
+
+% ================================================================
+\section*{Appendix S1. Complete Proofs of Theorems 1--3}
+% ================================================================
+
+\begin{proof}[Proof of Theorem 1 (Conditional Joint Physical Feasibility and Error Non-Expansiveness)]
+\textit{Part 1 (Observed-CV consistency).} Since $\bar{h}_\ell = \max(\underline{h}_\ell, C_\ell - \underline{m}_\ell) \ge \underline{h}_\ell$ and $\bar{m}_\ell = \max(\underline{m}_\ell, C_\ell - \hat{h}_\ell) \ge \underline{m}_\ell$, both clipping intervals $[\underline{h}_\ell, \bar{h}_\ell]$ and $[\underline{m}_\ell, \bar{m}_\ell]$ are non-empty for all $(\tilde{h}_\ell,\tilde{m}_\ell) \in \R^2$. Thus $\hat{h}_\ell \ge \underline{h}_\ell \ge h_\ell^{\mathrm{CV}}$ and $\hat{m}_\ell \ge \underline{m}_\ell = m_\ell^{\mathrm{CV}}$ unconditionally, while $\underline{o}_{\mathrm{down},\ell} \in [0,100]$ ensures $\hat{o}_{\mathrm{down},\ell} \in [\underline{o}_{\mathrm{down},\ell}, 100]$.
+
+\textit{Part 2 (Conditional joint storage feasibility).} Under $\underline{h}_\ell + \underline{m}_\ell \le C_\ell$, we have $C_\ell - \underline{m}_\ell \ge \underline{h}_\ell$, so $\bar{h}_\ell = C_\ell - \underline{m}_\ell$. Main Eq.~(9) yields $\hat{h}_\ell \le C_\ell - \underline{m}_\ell$, i.e., $C_\ell - \hat{h}_\ell \ge \underline{m}_\ell$. Substituting into Main Eq.~(10) gives $\bar{m}_\ell = C_\ell - \hat{h}_\ell$, hence $\hat{m}_\ell \le C_\ell - \hat{h}_\ell$ and $\hat{h}_\ell + \hat{m}_\ell \le C_\ell$.
+
+\textit{Part 3 (Error contraction).} Under the stated box assumptions ($\underline{h}_\ell \le h_\ell^\star$, $\underline{m}_\ell \le m_\ell^\star$, $h_\ell^\star + m_\ell^\star \le C_\ell$, $o_{\mathrm{down},\ell}^\star \in [\underline{o}_{\mathrm{down},\ell}, 100]$), we have $h_\ell^\star \le C_\ell - m_\ell^\star \le C_\ell - \underline{m}_\ell = \bar{h}_\ell$, so $h_\ell^\star \in [\underline{h}_\ell, \bar{h}_\ell]$. Because scalar clipping onto a closed convex interval containing $h_\ell^\star$ is non-expansive, $|\hat{h}_\ell - h_\ell^\star| \le |\tilde{h}_\ell - h_\ell^\star|$, and identically $|\hat{o}_{\mathrm{down},\ell} - o_{\mathrm{down},\ell}^\star| \le |\tilde{o}_{\mathrm{down},\ell} - o_{\mathrm{down},\ell}^\star|$. For moving demand, two exhaustive cases arise:
+\begin{itemize}
+  \item \emph{Case A ($m_\ell^\star \le \bar{m}_\ell = C_\ell - \hat{h}_\ell$):} Then $m_\ell^\star \in [\underline{m}_\ell, \bar{m}_\ell]$, so non-expansiveness gives $|\hat{m}_\ell - m_\ell^\star| \le |\tilde{m}_\ell - m_\ell^\star|$.
+  \item \emph{Case B ($m_\ell^\star > \bar{m}_\ell = C_\ell - \hat{h}_\ell$):} Because $m_\ell^\star \le C_\ell - h_\ell^\star$, this requires $\hat{h}_\ell > h_\ell^\star$ and yields
+  \begin{equation}
+    0 < m_\ell^\star - \bar{m}_\ell \le (C_\ell - h_\ell^\star) - (C_\ell - \hat{h}_\ell) = \hat{h}_\ell - h_\ell^\star.
+    \label{eq:s_case_b}
+  \end{equation}
+  If $\tilde{m}_\ell \ge \bar{m}_\ell$, then $\hat{m}_\ell = \bar{m}_\ell$ and $|\hat{m}_\ell - m_\ell^\star| = m_\ell^\star - \bar{m}_\ell \le |\hat{h}_\ell - h_\ell^\star|$. If instead $\tilde{m}_\ell < \bar{m}_\ell < m_\ell^\star$, then $\hat{m}_\ell = \max(\underline{m}_\ell, \tilde{m}_\ell) \in [\tilde{m}_\ell, \bar{m}_\ell]$ lies between $\tilde{m}_\ell$ and $m_\ell^\star$, so $|\hat{m}_\ell - m_\ell^\star| \le |\tilde{m}_\ell - m_\ell^\star|$.
+\end{itemize}
+Combining both cases proves $|\hat{m}_\ell - m_\ell^\star| \le \max(|\tilde{m}_\ell - m_\ell^\star|, |\hat{h}_\ell - h_\ell^\star|)$.
+\end{proof}
+
+\begin{proof}[Proof of Theorem 2 (Effective-Demand Sensitivity, Action-Margin Preservation, and Score Regret)]
+For any lane $\ell$ with $L_\ell \ge L_{\mathrm{veh}} = 5.0$~m, since $\clip(\cdot,0,1)$ is $1$-Lipschitz and $L_{\mathrm{veh}}/L_\ell \le 1$,
+\begin{align}
+  |\tilde{o}_{\mathrm{frac}}(\hat{h}_\ell,\hat{m}_\ell) - o_{\mathrm{frac},\ell}^\star|
+  &\le |\tilde{o}_{\mathrm{frac}}(\hat{h}_\ell,\hat{m}_\ell) - \tilde{o}_{\mathrm{frac}}(h_\ell^\star,m_\ell^\star)| + \delta_{\mathrm{occ},\ell}\nonumber\\
+  &\le |\hat{h}_\ell - h_\ell^\star| + |\hat{m}_\ell - m_\ell^\star| + \delta_{\mathrm{occ},\ell}.
+  \label{eq:s_occ_lip}
+\end{align}
+Applying the triangle inequality to the ground-truth and reconstructed effective lane demand definitions yields
+\begin{equation}
+  |\hat{q}_{\mathrm{eff},\ell} - q_{\mathrm{eff},\ell}^\star| \le 1.375\,|\hat{h}_\ell - h_\ell^\star| + 0.375\,|\hat{m}_\ell - m_\ell^\star| + 0.025\,\delta_{\mathrm{occ},\ell}.
+  \label{eq:s_qeff_lip}
+\end{equation}
+
+Next, since $\hat{a}_i$ is a $\tau$-approximate maximizer of $\widehat{S}_i$, we have $\widehat{S}_i(a_i^\star) - \widehat{S}_i(\hat{a}_i) \le \tau$. Adding and subtracting $\widehat{S}_i$ gives
+\begin{align}
+  0 \le S_i(a_i^\star) - S_i(\hat{a}_i)
+    &= \bigl[S_i(a_i^\star) - \widehat{S}_i(a_i^\star)\bigr] + \bigl[\widehat{S}_i(a_i^\star) - \widehat{S}_i(\hat{a}_i)\bigr]\nonumber\\
+    &\quad + \bigl[\widehat{S}_i(\hat{a}_i) - S_i(\hat{a}_i)\bigr] \le \varepsilon_S + \tau + \varepsilon_S = 2\varepsilon_S + \tau,
+    \label{eq:s_regret}
+\end{align}
+establishing the score-regret bound. Finally, if $a_i^\star$ is unique with margin $\gamma_S > \tau$ and $\varepsilon_S < \tfrac{1}{2}(\gamma_S - \tau)$, then for every $a \neq a_i^\star$,
+\begin{equation}
+  \widehat{S}_i(a_i^\star) - \widehat{S}_i(a) \ge \bigl[S_i(a_i^\star) - S_i(a)\bigr] - 2\varepsilon_S \ge \gamma_S - 2\varepsilon_S > \tau.
+  \label{eq:s_margin}
+\end{equation}
+Consequently, no suboptimal phase $a \neq a_i^\star$ can satisfy $\widehat{S}_i(a) \ge \max_{b\in\mathcal{A}_i}\widehat{S}_i(b) - \tau$, forcing $\hat{a}_i = a_i^\star$ identically.
+\end{proof}
+
+\begin{proof}[Proof of Theorem 3 (Practical Point-Queue Lyapunov Drift Bound for Deployed MP)]
+For each controlled lane $\ell \in \mathcal{L}$, write $\Delta_\ell(t) = x_\ell(t+1) - x_\ell(t) = A_\ell(t) + \sum_{k \in \mathcal{L}} r_{k\ell} d_k(t) - d_\ell(t)$. Expanding the quadratic Lyapunov function $V(x) = \tfrac{1}{2}\sum_{\ell \in \mathcal{L}} x_\ell^2$ gives
+\begin{equation}
+  V(x(t+1)) - V(x(t)) = \sum_{\ell \in \mathcal{L}} x_\ell(t)\Delta_\ell(t) + \frac{1}{2}\sum_{\ell \in \mathcal{L}} \Delta_\ell(t)^2.
+  \label{eq:s_lyap_expand}
+\end{equation}
+Since $0 \le d_k(t) \le s_{\max}$ and $A_\ell(t) \ge 0$, $|\Delta_\ell(t)| \le A_\ell(t) + (1+\sum_k r_{k\ell})s_{\max}$. Applying $(u+v)^2 \le 2u^2 + 2v^2$ and the conditional second-moment bound $\E[A_\ell(t)^2 \mid x(t)] \le M_A$ yields
+\begin{equation}
+  \frac{1}{2}\sum_{\ell \in \mathcal{L}}\E\bigl[\Delta_\ell(t)^2 \mid x(t)\bigr]
+  \le \sum_{\ell \in \mathcal{L}}\!\left[M_A + \left(1+\sum_{k \in \mathcal{L}} r_{k\ell}\right)^2 s_{\max}^2\right] \triangleq K_1.
+  \label{eq:s_k1}
+\end{equation}
+
+For the linear term in Eq.~\eqref{eq:s_lyap_expand}, let $w_k(t) = x_k(t) - \sum_{\ell \in \mathcal{L}} r_{k\ell} x_\ell(t)$. Rearranging sums gives $\sum_\ell x_\ell(t)(\sum_k r_{k\ell} d_k(t) - d_\ell(t)) = -\sum_k d_k(t) w_k(t)$. Comparing $d_k(t)w_k(t)$ with $s_k(\hat{a}(t))w_k(t)$: if $x_k(t) \ge s_k(\hat{a}(t))$, then $d_k(t) = s_k(\hat{a}(t))$; if $x_k(t) < s_k(\hat{a}(t))$, then $d_k(t) = x_k(t) \ge 0$ and $w_k(t) \le x_k(t)$ (as $r_{k\ell}, x_\ell(t) \ge 0$), whence
+\begin{equation}
+  \bigl(s_k(\hat{a}(t)) - d_k(t)\bigr)w_k(t) \le \bigl(s_k(\hat{a}(t)) - x_k(t)\bigr)x_k(t) \le \frac{s_k(\hat{a}(t))^2}{4} \le \frac{s_{\max}^2}{4}.
+  \label{eq:s_quad}
+\end{equation}
+Summing over $k \in \mathcal{L}$ and using $s_k(\hat{a}(t)) = s_k(\hat{a}_i(t))\ind\{k \in \mathcal{G}_i(\hat{a}_i(t))\}$ for $k \in \mathcal{L}_{\mathrm{in}}(i)$ gives $\sum_k s_k(\hat{a}(t))w_k(t) = \sum_{i \in \mathcal{I}} W_i(\hat{a}_i(t); x(t))$ and hence
+\begin{equation}
+  -\sum_{k \in \mathcal{L}} d_k(t)\,w_k(t) \le -\sum_{i \in \mathcal{I}} W_i(\hat{a}_i(t);x(t)) + \frac{|\mathcal{L}|s_{\max}^2}{4}.
+  \label{eq:s_discharge_gap}
+\end{equation}
+
+Next, because $\kappa > 0$, any $\tau_{\mathrm{tie}}$-approximate maximizer $\hat{a}_i(t)$ of $P_i(\cdot;\hat{q}(t))$ is a $(\kappa\tau_{\mathrm{tie}})$-approximate maximizer of $\kappa P_i(\cdot;\hat{q}(t))$. Applying Theorem~2's score-regret bound Eq.~\eqref{eq:s_regret} with $S_i(\cdot) = W_i(\cdot;x(t))$, $\widehat{S}_i(\cdot) = \kappa P_i(\cdot;\hat{q}(t))$, $\tau = \kappa\tau_{\mathrm{tie}}$, and discrepancy bound $|W_i(a_i;x(t)) - \kappa P_i(a_i;\hat{q}(t))| \le \kappa\varepsilon_i(t) + \delta_i^{\mathrm{law}}(t)$ yields
+\begin{equation}
+  W_i(\hat{a}_i(t);x(t)) \ge W_i(a_i^\star(t);x(t)) - 2\bigl(\kappa\,\varepsilon_i(t) + \delta_i^{\mathrm{law}}(t) + \tfrac{1}{2}\kappa\tau_{\mathrm{tie}}\bigr),
+  \label{eq:s_w_regret}
+\end{equation}
+where $a_i^\star(t) \in \argmax_{a_i \in \mathcal{A}_i} W_i(a_i;x(t))$. Since $\mathcal{A} = \prod_{i \in \mathcal{I}}\mathcal{A}_i$, the joint profile $a^\star(t) = (a_i^\star(t))_{i \in \mathcal{I}}$ maximizes $\sum_i W_i(a_i;x(t))$ over all joint actions, including the stabilizing stationary policy $\pi^\star$:
+\begin{align}
+  \sum_{\ell \in \mathcal{L}} x_\ell(t)\lambda_\ell - \sum_{i \in \mathcal{I}} W_i(a_i^\star(t);x(t))
+  &\le \sum_{\ell \in \mathcal{L}} x_\ell(t)\lambda_\ell - \E_{\pi^\star}\!\left[\sum_{i \in \mathcal{I}} W_i(a_i;x(t))\right]\nonumber\\
+  &= \sum_{\ell \in \mathcal{L}} x_\ell(t)\!\left(\lambda_\ell + \sum_{k \in \mathcal{L}} r_{k\ell}\bar{s}_k^{\pi^\star} - \bar{s}_\ell^{\pi^\star}\right) \le -\eta\|x(t)\|_1.
+  \label{eq:s_stab_slack}
+\end{align}
+Taking conditional expectation of Eq.~\eqref{eq:s_lyap_expand} given $x(t)$, substituting $\E[A_\ell(t)\mid x(t)] = \lambda_\ell$, and combining $K_1$ with Eqs.~\eqref{eq:s_discharge_gap}--\eqref{eq:s_stab_slack} establishes the conditional drift bound with $B = K_1 + \tfrac{1}{4}|\mathcal{L}|s_{\max}^2$.
+
+Finally, taking unconditional expectations, applying $\E[\Xi(t)] \le \bar{\Xi}$, and telescoping over $t = 0, \dots, T-1$ with $\E[V(x(0))] < \infty$ yields
+\begin{equation}
+  0 \le \E[V(x(T))] \le \E[V(x(0))] + T(B + 2\bar{\Xi}) - \eta\sum_{t=0}^{T-1}\E[\|x(t)\|_1].
+  \label{eq:s_telescope}
+\end{equation}
+Dividing by $\eta T$ and taking $\limsup_{T\to\infty}$ proves $\limsup_{T\to\infty}\frac{1}{T}\sum_{t=0}^{T-1}\E[\|x(t)\|_1] \le (B + 2\bar{\Xi})/\eta$.
+\end{proof}
+
+% ================================================================
+\section*{Algorithm S1. Offline Fitting and Online Zero-Shot Deployment}
+% ================================================================
+
+\begin{algorithm}[H]
+\caption{\method: zero-shot latent lane-state transfer and control}
+\label{alg:s_cfcmt_lq}
+\KwIn{Passive source logs $\mathcal{D}_{\mathrm{src}}$ (16~h), penetration $p_{\mathrm{CV}}$, optional passive target logs $\mathcal{D}_{\mathrm{tgt}}$}
+\tcp{Stage 1: offline source fitting (zero counterfactual branching)}
+Compute domain-balanced sample weights across six source domains\;
+Fit deconfounded residual HGB heads $f_h(\mathbf{z}^{(h)})$, $f_m(\mathbf{z}^{(m)})$, $f_o(\mathbf{z}^{(o)})$ around physical anchors (Main Eqs.~(7)--(9))\;
+\eIf{zero-shot deployment ($B=0$, primary)}{
+  Set $(\alpha_k,\beta_k) \leftarrow (1,0)$ for $k\in\{h,m,o\}$\;
+}{
+  Fit optional Red-Gated EB affine adapters on $\mathcal{D}_{\mathrm{tgt}}$ with 5\% relative two-fold seed OOF admission gate\;
+}
+\tcp{Stage 2: online closed-loop control ($\Delta t=10$~s)}
+\For{each simulation second $t = 1, \dots, 3{,}600$}{
+  Update 1-Hz CV observer states $\hat{\lambda}_{\ell,\tau_w}, \hat{q}_{\mathrm{sw},\ell}, \hat{q}_{\mathrm{cons},\ell}$\;
+  \If{$t \bmod \Delta t = 0$}{
+    Extract deconfounded parent vectors $(\mathbf{z}_\ell^{(h)},\mathbf{z}_\ell^{(m)},\mathbf{z}_\ell^{(o)})$ and anchors\;
+    Apply joint physical sandwich projection and compute $\hat{q}_{\mathrm{eff},\ell}$\;
+    \For{each intersection $i \in \mathcal{I}$}{
+      Select $a_i^\star = \argmax_{a\in\mathcal{A}_i} P_i(a;\hat{q})$ and dispatch to shared safe clearance executor\;
+    }
+  }
+}
+\end{algorithm}
+
+% ================================================================
+\section*{Supplementary Tables S1--S4 and Fig. S1}
+% ================================================================
+
+\begin{table}[ht!]
+\centering
+\caption{Simulation protocol, disjoint seed partitions, and multi-city benchmark.}
+\label{tab:s_setup}
+\small
+\begin{tabular}{@{}lp{11.4cm}@{}}
+\toprule
+Specification & Configuration\\
+\midrule
+Simulator & SUMO 1.22.0 (\'Alvarez L\'opez et al., 2018), 3,600-s horizon, $\Delta t = 10$~s, 60-s warmup, 0 automatic vehicle teleports\\
+Sensing & Default $p_{\mathrm{CV}}=10\%$ via deterministic trip-persistent hash; nested sweep $p_{\mathrm{CV}} \in \{5\%,10\%,20\%,50\%,100\%\}$\\
+Source training & 16 passive 1-h rollouts across 6 source domains (8 scenarios: Hangzhou $4\times 4$ grid, Hangzhou heterogeneous peak, Atlanta $1\times 5$ arterial, Cologne 1 and 3, Ingolstadt 7, RESCO grid $4\times 4$ and arterial $4\times 4$) on 2 source seeds; 560,028 lane-epoch rows; 0 counterfactual branches\\
+Target cities & 1) Los Angeles $1\times 4$ arterial (4 signals, $K_i\in\{2,4\}$, 46 lanes); 2) Jinan $3\times 4$ grid (12 signals, $K_i=8$, 144 lanes, 3 demand regimes); 3) Salt Lake City dual corridors (4 signals, $K_i=8$, 52 lanes, 2 corridors calibrated from 65 Q1 2023 detector weekdays)\\
+Main confirmation & 20 held-out test seeds per city (Cohort~A: seeds 1--10; Cohort~B: seeds 11--20); 2,880 evaluation cells across 25 policies\\
+Robustness sweeps & Experiment~C: 3 independent 2-seed adaptation draws ($d_0, d_1, d_2$; 720 cells on Cohort~A); Experiment~D: 5 nested $p_{\mathrm{CV}}$ levels on Cohort~A (2,400 rows; 1,920 non-overlapping)\\
+Total scale & 5,520 distinct (scenario, seed, policy, draw, $p_{\mathrm{CV}}$) evaluation cells (5,400 non-frozen + 120 frozen DRL; 6,000 logged records)\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[ht!]
+\centering
+\caption{Offline holdout state estimation RMSE across three unseen target cities at $p_{\mathrm{CV}}=10\%$ ($t \ge 1{,}860$~s).}
+\label{tab:s_offline_rmse}
+\small
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+ & \multicolumn{2}{c}{Los Angeles} & \multicolumn{2}{c}{Jinan} & \multicolumn{2}{c}{Salt Lake City}\\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(lr){6-7}
+Estimator & $q_{\mathrm{eff}}$ (veh-eq) & $o_{\mathrm{down}}$ (\%) & $q_{\mathrm{eff}}$ (veh-eq) & $o_{\mathrm{down}}$ (\%) & $q_{\mathrm{eff}}$ (veh-eq) & $o_{\mathrm{down}}$ (\%)\\
+\midrule
+Cons-GP physics & 4.63 & 6.94 & 4.83 & 3.12 & 5.34 & 8.76\\
+Physics anchor & 4.11 & 9.28 & 5.21 & 2.76 & 6.90 & 8.60\\
+Source-Placebo ($B=0$) & 4.03 & 9.22 & 5.10 & 2.75 & 6.31 & 8.59\\
+Dense-LQ (53 feat.) & 3.53 & 4.36 & 4.13 & 2.40 & 2.93 & 4.24\\
+Deconf-Dense (48 feat.) & 3.58 & 4.73 & 4.11 & 2.31 & 2.68 & 4.65\\
+CFCMT-LQ ($B=0$, zero-shot) & 3.56 & 4.38 & 4.08 & 2.32 & 2.78 & 5.51\\
+CFCMT-LQ (FS-60m, EB) & 3.56 & 4.38 & 4.08 & 2.32 & 2.49 & 4.95\\
+Target-Only (FS-30m) & 3.57 & 4.23 & 4.30 & 2.31 & 3.01 & 3.52\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[ht!]
+\centering
+\caption{Complete pre-registered Family 3 (Los Angeles superiority and $+5.0$-s non-inferiority, $n=20$ seeds) and legacy Cohort A (seeds 1--10, $n=10$ seeds) paired block sign-flip results.}
+\label{tab:s_fam3_coha}
+\footnotesize
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}llrrrrrrr@{}}
+\toprule
+ & & \multicolumn{3}{c}{$\Delta$ Waiting time (s)} & \multicolumn{3}{c}{$\Delta$ System veh-hours} & \\
+\cmidrule(lr){3-5}\cmidrule(lr){6-8}
+Tier & Comparison (Candidate $-$ Baseline) & Mean & 95\% CI & Holm $p$ & Mean & 95\% CI & Holm $p$ & Note\\
+\midrule
+Fam.\ 3 & LA: CFCMT-LQ ($B=0$, MP) vs.\ Cons-GP & $-57.91$ & $[-213.68,\,+83.82]$ & 1.0000 & $-28.48$ & $[-93.62,\,+36.85]$ & 1.0000 & Sup.-only (NS)\\
+ & LA: CFCMT-LQ ($B=0$, MP) vs.\ Cons-MP & $-84.42$ & $[-267.30,\,+88.03]$ & 1.0000 & $-29.01$ & $[-106.52,\,+45.47]$ & 1.0000 & NI $+5.0$ s: FAIL\\
+ & LA: CFCMT-LQ ($B=0$, MP) vs.\ Deconf-Dense (MP) & $-111.66$ & $[-267.56,\,+46.92]$ & 1.0000 & $-72.97$ & $[-150.90,\,+6.36]$ & 0.5247 & Sup.-only (NS)\\
+ & LA: CFCMT-LQ ($B=0$, MP) vs.\ Source-Placebo (MP) & $-101.30$ & $[-281.89,\,+63.12]$ & 1.0000 & $-48.24$ & $[-132.49,\,+30.18]$ & 1.0000 & NI $+5.0$ s: FAIL\\
+ & LA: CFCMT-LQ ($B=0$, MP) vs.\ Cons-SAGP & $-24.35$ & $[-161.52,\,+109.27]$ & 1.0000 & $-4.54$ & $[-74.86,\,+66.51]$ & 1.0000 & NI $+5.0$ s: FAIL\\
+ & LA: CFCMT-LQ (FS-60m, SAGP) vs.\ Cons-SAGP & $+16.83$ & $[-83.23,\,+120.26]$ & 1.0000 & $+11.91$ & $[-41.88,\,+60.80]$ & 1.0000 & NI $+5.0$ s: FAIL\\
+\midrule
+Coh.\ A & CFCMT-LQ ($B=0$, MP) vs.\ Cons-GP & $-40.80$ & $[-141.79,\,+52.46]$ & 1.0000 & $-22.63$ & $[-64.80,\,+18.78]$ & 1.0000 & 1/10 LA col.\\
+ & CFCMT-LQ ($B=0$, MP) vs.\ MaxRed-Cons-GP & $-32.67$ & $[-126.76,\,+58.26]$ & 1.0000 & $-18.76$ & $[-60.40,\,+23.46]$ & 1.0000 & NS\\
+ & CFCMT-LQ ($B=0$, MP) vs.\ Cons-MP & $-61.46$ & $[-176.80,\,+52.63]$ & 1.0000 & $-25.97$ & $[-75.17,\,+22.76]$ & 1.0000 & NS\\
+ & CFCMT-LQ ($B=0$, MP) vs.\ Cons-SAGP & $+0.20$ & $[-83.15,\,+86.96]$ & 1.0000 & $+1.81$ & $[-35.47,\,+42.89]$ & 1.0000 & NS\\
+ & CFCMT-LQ ($B=0$, MP) vs.\ Dense-LQ (MP) & $-87.57$ & $[-136.51,\,-15.67]$ & 0.2804 & $-54.30$ & $[-83.87,\,-16.66]$ & 0.1807 & CI $< 0$\\
+ & CFCMT-LQ ($B=0$, MP) vs.\ Deconf-Dense (MP) & $-41.40$ & $[-136.15,\,+56.32]$ & 1.0000 & $-24.88$ & $[-70.01,\,+22.18]$ & 1.0000 & NS\\
+ & CFCMT-LQ ($B=0$, MP) vs.\ Target-Only (MP) & $-193.10$ & $[-321.61,\,-72.13]$ & 0.1252 & $-113.51$ & $[-160.85,\,-61.28]$ & 0.0314 & Veh-h sig.\\
+ & CFCMT-LQ ($B=0$, MP) vs.\ Source-Placebo (MP) & $-31.52$ & $[-121.31,\,+53.67]$ & 1.0000 & $-19.06$ & $[-57.24,\,+18.21]$ & 1.0000 & NS\\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\begin{table}[ht!]
+\centering
+\caption{Complete Experiment C (three disjoint adaptation draws, $d_0, d_1, d_2$) and Experiment D (five nested CV penetration levels) numerical results on Cohort A (10 seeds).}
+\label{tab:s_exp_cd}
+\footnotesize
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+\multicolumn{7}{@{}l}{\textit{(a) Experiment C: three independent adaptation draws ($p_{\mathrm{CV}}=10\%$, 720 cells)}}\\
+\midrule
+Controller & Mean (s) & Between-draw SD (s) & Worst draw (s) & Min comp.\ (\%) & $\Delta$ vs.\ $B=0$ (s) & LA collapse (/30)\\
+\midrule
+CFCMT-LQ (FS-30m, MP) & 190.99 & 18.86 & 212.77 & 83.70 & $+11.73$ & 4/30 (13.3\%)\\
+CFCMT-LQ (FS-60m, SAGP) & 207.35 & 9.84 & 217.39 & 82.84 & $+9.65$ & 7/30 (23.3\%)\\
+Target-Only (FS-30m, MP) & 249.40 & 60.29 & 317.42 & 73.18 & $+70.14$ & 16/30 (53.3\%)\\
+Target-Only (FS-30m, SAGP) & 285.21 & 41.30 & 332.40 & 72.66 & $+87.51$ & 20/30 (66.7\%)\\
+\midrule
+\multicolumn{7}{@{}l}{\textit{(b) Experiment D: three-city equal-weight waiting time (s) across five nested $p_{\mathrm{CV}}$ levels (2,400 rows)}}\\
+\midrule
+Controller & 5\% & 10\% & 20\% & 50\% & 100\% & Monotone?\\
+\midrule
+Oracle-MP (full obs.) & 101.63 & 101.63 & 101.63 & 101.63 & 101.63 & Ceiling\\
+Cons-GP (physics) & 227.09 & 220.06 & 168.62 & 125.60 & 123.92 & Yes\\
+Cons-MP (physics) & 290.69 & 240.72 & 185.91 & 153.47 & 121.95 & Yes\\
+Cons-SAGP (physics) & 283.76 & 179.06 & 131.74 & 123.35 & 122.02 & Yes\\
+CFCMT-LQ ($B=0$, MP) [Primary] & 208.44 & 179.26 & 155.70 & 116.21 & 103.95 & Yes (3/3 cities)\\
+CFCMT-LQ ($B=0$, SAGP) & 174.37 & 197.70 & 134.31 & 117.03 & 102.26 & No (LA 10\%)\\
+CFCMT-LQ (FS-30m, MP) & 210.46 & 180.28 & 201.15 & 116.35 & 103.95 & No (LA 20\%)\\
+CFCMT-LQ (FS-60m, SAGP) & 223.79 & 197.47 & 177.04 & 117.05 & 101.98 & Yes\\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\begin{figure}[ht!]
+\centering
+\includegraphics[width=0.95\textwidth]{figures/FigS1.pdf}
+\caption{Multi-draw adaptation robustness across three disjoint target adaptation draws ($d_0, d_1, d_2$) on Cohort~A at $p_{\mathrm{CV}}=10\%$. (a) Three-city mean waiting time with between-draw sample SD bars and individual draw markers compared with law-matched zero-shot ($B=0$) reference lines: zero-shot outperforms few-shot on average, while Red-Gated EB reduces between-draw SD by $3.20\times$ relative to matched 30-min Target-Only MP ($18.86$~s vs.\ $60.29$~s). (b) Los Angeles collapse counts per draw and totals across 30 draw--seed evaluations (zero collapses occurred in Jinan or Salt Lake City).}
+\label{fig:s_adaptation_draws}
+\end{figure}
+
+\end{document}
